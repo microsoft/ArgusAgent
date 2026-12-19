@@ -1,5 +1,7 @@
 # System Audit: Six Complaints, Measured
 
+> **Historical snapshot:** counts and paths were measured when this was written, and several named files no longer exist. See [ROADMAP.md](ROADMAP.md).
+
 Six problems were raised about the runtime. This document checks each against the
 code rather than against impressions. Every number below was measured on the tree
 at the time of writing and can be re-derived with the command given.
@@ -170,8 +172,8 @@ says so:
 
 | Concern | Implementations |
 | --- | --- |
-| Ledgers | `core/evidence_ledger.py`, `verticals/quant/search_ledger.py`, `verticals/research/literature_ledger.py` |
-| Locks / leases | `core/daemon_lock.py`, `core/file_lock.py`, `core/workspace_lease.py`, `tools/gpu_lease.py` |
+| Ledgers | `verticals/quant/search_ledger.py`, `verticals/research/literature_ledger.py` |
+| Locks / leases | `core/daemon_lock.py`, `core/file_lock.py`, `core/workspace_lease.py` |
 | State persistence | `core/pipeline_state.py`, `core/knob_store.py`, `daemon/state.py`, `life/memory.py`, `webapi/project_state.py` |
 
 **Size.** 31 files exceed 1,000 lines and 6 exceed 2,000. The largest is

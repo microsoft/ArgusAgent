@@ -1,11 +1,12 @@
-import type { BacklogItem } from './types.js';
+import type { BacklogSummary } from './types.js';
 
-const TERMINAL = new Set(['done', 'completed', 'failed', 'skipped']);
+// The backlog's sinks (`_TERMINAL_STATUSES` in argus/life/memory.py).
+const TERMINAL = new Set(['done', 'completed', 'failed', 'aborted', 'skipped']);
 
-export function isTerminalBacklogItem(item: BacklogItem): boolean {
+export function isTerminalBacklogItem(item: Pick<BacklogSummary, 'status'>): boolean {
   return TERMINAL.has(item.status);
 }
 
-export function visibleBacklogItems(items: BacklogItem[], history: boolean): BacklogItem[] {
+export function visibleBacklogItems<T extends BacklogSummary>(items: T[], history: boolean): T[] {
   return items.filter((item) => isTerminalBacklogItem(item) === history);
 }

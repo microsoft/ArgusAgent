@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Argus",
-  "version": "0.1.8",
+  "version": "0.4.1",
   "identifier": "cn.argusbot.desktop",
   "build": {
     "beforeDevCommand": "npm run ui:dev",
@@ -48,7 +48,11 @@
     "homepage": "https://github.com/lbx154/Argus",
     "shortDescription": "Argus autonomous research runtime",
     "resources": {
-      "../resources/argus-backend": "argus-backend"
+      "../../packages/core/dist/argus.mjs": "argus-core/dist/argus.mjs",
+      "../../packages/core/prompts": "argus-core/prompts",
+      "../../packages/core/skills": "argus-core/skills",
+      "../../packages/core/starter": "argus-core/starter",
+      "../../packages/core/web": "argus-core/web"
     },
     "icon": [
       "icons/icon-light-rounded.png",
@@ -57,7 +61,6 @@
     "windows": {
       "allowDowngrades": false,
       "certificateThumbprint": null,
-      "digestAlgorithm": "sha256",
       "nsis": {
         "installMode": "currentUser",
         "displayLanguageSelector": false,

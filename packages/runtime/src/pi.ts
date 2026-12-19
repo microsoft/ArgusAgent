@@ -1,7 +1,7 @@
 import { isJsonObject, type JsonObject, type RunnerResult, type RunnerStreamEvent } from '@argus/contracts';
 import { PiEventConsumer } from './piEvents.js';
 import { PiAccountingAccumulator } from './piAccounting.js';
-import { executeProcess, type ProcessOptions, type ProcessGuardianOptions } from './process.js';
+import { executeProcess, type ProcessOptions } from './process.js';
 import { PI_OUTPUT_SCHEMA_EXTENSION, piChildEnvironment, snapshotPiRequest, validatePiCapabilities } from './piConfiguration.js';
 
 export interface PiRunRequest {
@@ -34,7 +34,6 @@ export interface PiBackendOptions {
   terminateGraceMs?: number;
   maxLineBytes?: number;
   maxBufferedBytes?: number;
-  guardian?: ProcessGuardianOptions;
 }
 
 export interface RunnerBackend {
@@ -66,7 +65,7 @@ export function buildPiCommand(request: PiRunRequest): string[] {
   return args;
 }
 
-/** Experimental transport adapter; the Python daemon still owns task/budget state. */
+/** Experimental transport adapter; the Python daemon still owns task state. */
 export class PiBackend implements RunnerBackend {
   constructor(private readonly options: PiBackendOptions = {}) {}
   fork(): PiBackend { return new PiBackend({ ...this.options }); }

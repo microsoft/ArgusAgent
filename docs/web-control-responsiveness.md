@@ -1,38 +1,52 @@
-# Web request cancellation
+# Web work controls and request lifetimes
 
-The composer stops its current Manager request on the server. Every submission
-has a fresh `request_id`; `POST /api/projects/{sid}/message/cancel` targets that
-identity. The cancellation POST has its own connection lifetime and a five-second
-client deadline. Closing the SSE reader alone does not communicate cancellation.
-WebAPI protocol 1.16 advertises `manager.request-cancel.v1`; the matching frontend
-requires it, so a new Stop button cannot silently target an older server that
-only understands browser disconnection. Update the tenant backends and portal
-frontend together during release.
+## Workbench navigation and runtime controls
 
-The trial portal reserves connections for cancellation and daemon Stop, separate
-from model-backed messages, snapshot reads and objective changes. Cancellation
-in the WebAPI is memory-only and does not wait for the Manager session lock or a
-shared HTTP worker. The request callback reaches the run gateway and the provider
-process through `RunnerOptions.external_interrupt_reason_provider`.
+The main views are Map, Conversation, and Workbench. Workbench modules are
+Research timeline, Work progress, Code workspace (read-only), and Runtime controls,
+in that order.
+Runtime controls replaces the separate operations modal and project overview.
+Legacy `view=mission` links open the conversation; removed or invalid module
+selections open Runtime controls. Task history and execution capabilities are
+unchanged. New work and adjustments belong in the conversation rather than a
+second composer inside runtime controls.
 
-The app owns a bounded request registry. Cancellation arriving before submission
-leaves a short-lived marker; a late cancellation cannot stop another request.
-Active requests are never evicted. Finished identities and early cancellations
-remain for 120 seconds; when retained capacity is full, admission fails explicitly.
-IDs are single-use and clients must not replay a failed message POST automatically.
-The registry is process-local, matching the current single-process WebAPI runtime.
+Runtime controls reads device telemetry while visible and keeps maintenance,
+recovery, and diagnostics collapsed until needed. Opening the page does not
+check/apply source updates, restart a daemon, or submit work. Stop interrupts
+current work immediately. Maintenance commands retain command revisions and
+explicit confirmation. Read-only views cannot execute controls.
 
-The worker owns completion of its cancellation lease. If an HTTP coroutine exits
-while its synchronous provider thread is still running, that thread remains
-cancellable. A cancelled request still waiting for a worker slot cannot enter the
-Manager later. Streaming and ordinary message delivery use the same startup
-checks: only pending work can restart an executor, and a newer Stop or objective
-change invalidates an older handoff. Startup and its acknowledgement share the
-daemon command execution lock; model calls and slow status reads stay outside it.
+Each GPU card displays the host's original device index, reported model,
+compute utilization, memory usage, and Argus reservation state. Computing,
+reserved, memory occupied, and no activity are distinct observations. Host
+telemetry includes other programs; zero utilization is not proof that a device
+is exclusively available. Probe failures remain visible rather than becoming
+idle cards. The authenticated resource API exposes these normalized facts
+without device UUIDs, owner identities, or private project paths.
 
-Stopping a reply cancels the foreground request. Work already handed to the team
-has its separate task/daemon Stop controls. Changing the selected project only
-detaches its browser conversation; it does not implicitly cancel project work.
+The attachment button uses the existing Argus mark while retaining its Add files
+label and file-picker behavior. Core transitions use brief opacity/transform
+feedback, do not replay on every streamed fragment, and honor reduced motion.
+
+The TypeScript cockpit has one Stop control for the selected project. After
+confirmation, `POST /api/projects/{sid}/daemon/stop` interrupts every call under
+way, including the Manager's reply. Files, records and interrupted messages
+are kept; Resume (`POST /api/projects/{sid}/daemon/start`) continues the work.
+The server exposes `daemon.resumable` when there is work to take up.
+
+A send still waiting for its attachments is cancelled locally because its
+message has not reached the server; its text and attachments remain in the
+composer. Changing projects only detaches the browser conversation and leaves
+server work running. Closing the SSE reader alone does not stop that work.
+
+Keyboard help lists the available shortcuts. Read-only presentation links use
+`?kiosk=1`.
+
+## Legacy Python runtime
+
+The following sections describe request lifetimes in the Python runtime, which
+continues serving existing projects separately from the TypeScript core.
 
 ## Dispatch confirmation
 
@@ -74,58 +88,12 @@ and real short sleeps through the complete SkillLoop path.
 
 ## Ownership boundaries
 
-The accounting worker and role prompt reads have separate lifetimes. Their
-ownership rules are documented below so cancellation changes can be reviewed
-without treating the whole runner as a single black box.
-
-### Gateway accounting ownership
-
-`trial/gateway.py` owns HTTP admission, provider dispatch and response selection.
-`trial/gateway_accounting.py` owns bounded billing leases and a single SQLite
-worker. A cancelled HTTP request releases its HTTP slot promptly; its billing
-lease remains owned until any late reservation, settlement and upstream response
-close finish. Repeated cancellation therefore cannot create an unlimited worker
-queue. `trial/gateway_observation_queue.py` coalesces optional status snapshots
-with a separate bound and never makes HTTP wait for those snapshots.
-
-`trial/store.py` remains the accounting authority. A durable operation key makes
-reservation replay idempotent and links cleanup to a reservation even when its
-ID never reached the HTTP caller. The provider may be called only after a
-`submitted` intent commits. On restart, an active managed `reserved` operation
-can be refunded; `submitted` and legacy interrupted work remain conservatively
-charged. Submission intent alone does not prove a provider received the call.
-Terminal settlement fixes the charge and TPM expiry once.
-
-Each lease freezes its selected usage before asynchronous cleanup starts.
-Cancellation or a later fallback cannot replace known usage with an unknown
-estimate. Successful JSON/SSE completion waits for settlement within its
-deadline. Cancelled, timed out or failed streams detach from cleanup while the
-gateway keeps ownership. A durable settlement failure makes health report
-`billing_recovery_required` and blocks new model admissions until recovery.
-
-An admitted lease also owns one disconnect watcher during upstream preparation,
-response headers and JSON body reads. A real `http.disconnect` cancels the
-current request task while it awaits upstream I/O. The watcher stops
-synchronously before SSE handoff, where StreamingResponse takes over disconnect
-listening. No new await splits response ownership from handoff. Cleanup collects
-the watcher before returning billing capacity, including cancellation consumed
-by AnyIO or cancellation before the watcher started.
-
-The request still owns a transport that consumes cancellation and returns late:
-its response is closed without reading a late body, and shutdown retains the
-process lock until cleanup ends. This is cooperative cancellation, not forced
-termination of arbitrary transport code. Once valid JSON usage has been read,
-it is captured before the final disconnect check so a late disconnect cannot
-replace known usage with the reservation estimate. The current authorization
-method reads its vault synchronously; a synthetic awaited-authorization barrier
-does not prove that vault I/O itself became interruptible.
-
-Lifespan shutdown rejects new request owners and drains requests, leases,
-response closes and observations before releasing `gateway.lock`. Tests and
-operators use `accounting.wait_idle()` to establish quiescence; observing zero
-active rows before a blocked reservation commits is insufficient. The worker's
-SQLite transaction timeout still applies: cancelling HTTP does not kill a
-transaction already running in its worker.
+Role prompt reads have their own lifetime. Their ownership rules are documented
+below so cancellation changes can be reviewed without treating the whole runner
+as a single black box. The hosted trial gateway's accounting, once described
+here, was removed from this branch with the old trial code (2026-10-30): hosting
+code belongs in the hosting repository (the `hosting` submodule,
+lbx154/argus-hosting).
 
 ### Role prompt reads
 
@@ -163,9 +131,7 @@ protocol before making intake cancellation-aware.
 `test_message_cancellation_lifecycle.py` cancels actual route coroutines while
 threads are running or queued. `test_message_stop_delivery.py` covers provider
 interruption, stale handoffs, resolved questions and paused/completed task replay
-through both HTTP message transports. Trial proxy tests hold ordinary connections
-open while forwarding cancellation on the reserved pool. Frontend tests cover
-independent cancellation, its deadline and request IDs on plain HTTP.
+through both HTTP message transports.
 
 `test_dispatch_receipt_truth.py` drives the real Manager/canonical Backlog through
 both HTTP transports with deterministic classification and startup, including

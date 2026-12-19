@@ -6,7 +6,7 @@ vi.mock('../i18n', () => ({
   useI18n: () => ({ locale: 'en', t: (key: string) => key }),
 }));
 
-it('gives an empty workspace one primary action plus the phone menu', () => {
+it('offers an empty workspace a direct start, four draft examples and the phone menu', () => {
   const html = renderToStaticMarkup(<Landing
     loading={false}
     hasProjects={false}
@@ -15,12 +15,16 @@ it('gives an empty workspace one primary action plus the phone menu', () => {
     onNew={() => undefined}
     onChoose={() => undefined}
   />);
-  expect(html).toContain('Start a project');
+  expect(html).toContain('What would you like to accomplish?');
   expect(html).toContain('landing.new');
-  // One primary action; the second button is the phone-only menu (hidden at lg).
-  expect(html.match(/<button /g)).toHaveLength(2);
-  expect(html).toContain('landing.menu');
-  expect(html).toContain('class="lg:hidden"');
+  expect(html.match(/<button /g)).toHaveLength(9);
+  expect(html.match(/class="starter-card showcase-card"/g)).toHaveLength(3);
+  expect(html).toContain('aria-label="topbar.openSessions"');
+  expect(html).toContain('class="landing-navigation lg:hidden"');
+  expect(html.match(/class="[^"]*landing-mark text-ink"/g)).toHaveLength(1);
+  expect(html).toContain('width:var(--landing-mark-size);height:var(--landing-mark-size)');
+  expect(html.indexOf('landing-mark text-ink')).toBeLessThan(html.indexOf('<h1'));
+  expect(html).toContain('class="landing-intro"');
 });
 
 it('does not offer plugin management while the host is disconnected', () => {
@@ -34,4 +38,20 @@ it('does not offer plugin management while the host is disconnected', () => {
     onChoose={() => undefined}
   />);
   expect(html).not.toContain('aria-label="Plugins"');
+  expect(html).not.toContain('landing-mark text-ink');
+});
+
+it.each([
+  { loading: true, hasProjects: false },
+  { loading: false, hasProjects: true },
+])('does not add a landing logo to the loading or existing-project state: %j', (state) => {
+  const html = renderToStaticMarkup(<Landing
+    {...state}
+    canCreate
+    onRetry={() => undefined}
+    onNew={() => undefined}
+    onChoose={() => undefined}
+  />);
+  expect(html).not.toContain('landing-mark text-ink');
+  if (state.loading) expect(html.match(/data-logo="rounded-mark"/g)).toHaveLength(1);
 });

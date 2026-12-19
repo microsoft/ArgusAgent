@@ -1,25 +1,48 @@
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useReducer, useRef, useState } from 'react';
-import { api, isAuthenticationError, openStream, type EventMsg, type ProjectIndex, type Snapshot } from './api';
-import { eventKey } from '../../core/src/events';
+import { queryOptions, replaceEqualDeep, useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useEffect, useRef, useState } from 'react';
+import { api, isAuthenticationError, type ProjectState, type ProjectIndex, type Snapshot } from './api';
+import { requireSnapshotContract } from '../../core/src/protocol';
+import { POLL_CAPABILITY, useCapability } from './lib/capabilities';
 import { cacheProjectName } from './lib/projectName';
-import { PageUpdateRequiredError } from './lib/pageUpdate';
+import { workspaceApi } from './research-workbench/workspaceApi';
+
+/** Trailing-edge throttle for hot props. Streamed events arrive many times a
+ * second while agents work; the memoized map only needs a beat-level view. */
+export function useThrottledValue<T>(value: T, ms: number): T {
+  const [current, setCurrent] = useState(value);
+  const latest = useRef(value);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stamp = useRef(0);
+  latest.current = value;
+  useEffect(() => {
+    if (value === current) return;
+    const due = stamp.current + ms - Date.now();
+    if (due <= 0) {
+      stamp.current = Date.now();
+      setCurrent(value);
+      return;
+    }
+    if (timer.current) return;
+    timer.current = setTimeout(() => {
+      timer.current = null;
+      stamp.current = Date.now();
+      setCurrent(latest.current);
+    }, due);
+  }, [value, current, ms]);
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current);
+  }, []);
+  return current;
+}
 
 /* ------------------------------------------------------------------ REST */
 
 export const PROJECT_POLL_MS = 15_000;
-export const PROJECT_COST_POLL_MS = 5_000;
 export const SNAPSHOT_POLL_MS = 8_000;
 export const ACTIVE_DAEMON_POLL_MS = 2_000;
-export const ARTIFACTS_POLL_MS = 10_000;
-export const GIT_DIFF_POLL_MS = 10_000;
 
 export function queryRetryPolicy(failureCount: number, error: unknown): boolean {
-  return !isAuthenticationError(error) && !(error instanceof PageUpdateRequiredError) && failureCount < 1;
-}
-
-export function projectCostPollInterval(error: unknown): number | false {
-  return isAuthenticationError(error) ? false : PROJECT_COST_POLL_MS;
+  return !isAuthenticationError(error) && failureCount < 1;
 }
 
 export function projectPollInterval(index?: ProjectIndex): number {
@@ -34,114 +57,108 @@ export function snapshotPollInterval(snapshot?: Snapshot): number {
     : SNAPSHOT_POLL_MS;
 }
 
-export const useProjects = () =>
-  useQuery({
+export function useProjects() {
+  const polled = useCapability(POLL_CAPABILITY);
+  return useQuery({
     queryKey: ['projects'],
     queryFn: api.projectIndex,
-    refetchInterval: (query) => projectPollInterval(query.state.data),
+    refetchInterval: (query) => polled && projectPollInterval(query.state.data),
   });
+}
 
-export const useProjectCosts = () =>
-  useQuery({
-    queryKey: ['project-costs'],
-    queryFn: ({ signal }) => api.projectCosts(signal),
-    retry: queryRetryPolicy,
-    refetchInterval: (query) => projectCostPollInterval(query.state.error),
-    refetchIntervalInBackground: false,
-  });
+/** Apply list changes and the selected project's snapshot from the page's single stream. */
+export function cacheProjectState(queryClient: QueryClient, state: ProjectState): void {
+  if (state.type === 'projects') {
+    queryClient.setQueryData<ProjectIndex>(['projects'], { projects: state.projects, local_cwd: state.local_cwd });
+  } else if (state.type === 'snapshot') {
+    queryClient.setQueryData(['snapshot', state.id], requireSnapshotContract(state.snapshot));
+  } else {
+    const { id, row } = state;
+    queryClient.setQueryData<ProjectIndex>(['projects'], (index) => index && {
+      ...index, projects: [...index.projects.filter((project) => project.id !== id), ...row ? [row] : []],
+    });
+    void queryClient.invalidateQueries({ queryKey: ['backlog-item', id] });
+  }
+}
 
-export const useSnapshot = (sid: string | null) =>
-  useQuery({
-    queryKey: ['snapshot', sid],
-    queryFn: ({ signal }) => api.activeSnapshot(sid!, signal),
+/** A project's snapshot, however it arrives: read, read again, or pushed. A reply read before a
+ * pushed snapshot can arrive after it, so of two the page keeps the one the server read later. */
+export const snapshotQuery = (sid: string | null) => queryOptions({
+  queryKey: ['snapshot', sid],
+  queryFn: ({ signal }) => api.snapshot(sid!, signal),
+  structuralSharing: (held: unknown, next: unknown) =>
+    ((held as Snapshot | undefined)?.read_at ?? 0) > ((next as Snapshot).read_at ?? 0) ? held : replaceEqualDeep(held, next),
+});
+
+export function useSnapshot(sid: string | null) {
+  const polled = useCapability(POLL_CAPABILITY);
+  return useQuery({
+    ...snapshotQuery(sid),
     enabled: !!sid,
-    refetchInterval: (query) => snapshotPollInterval(query.state.data),
+    refetchInterval: (query) => polled && snapshotPollInterval(query.state.data),
   });
-
-export const useStatus = (sid: string | null, enabled = true) =>
-  useQuery({
-    queryKey: ['status', sid],
-    queryFn: ({ signal }) => api.status(sid!, signal),
-    enabled: !!sid && enabled,
-    refetchInterval: enabled ? 6_000 : false,
-  });
-
-export const useJournal = (sid: string | null, n = 30, enabled = true) =>
-  useQuery({
-    queryKey: ['journal', sid, n],
-    queryFn: ({ signal }) => api.journal(sid!, n, signal),
-    enabled: !!sid && enabled,
-    refetchInterval: enabled ? 8_000 : false,
-  });
-
-export const useDoctor = (sid: string | null, enabled: boolean) =>
-  useQuery({ queryKey: ['doctor', sid], queryFn: ({ signal }) => api.doctor(sid!, signal), enabled: !!sid && enabled });
+}
 
 export const useConfig = (sid: string | null, enabled: boolean) =>
   useQuery({ queryKey: ['config', sid], queryFn: ({ signal }) => api.config(sid!, signal), enabled: !!sid && enabled });
 
-export const useIdentity = (sid: string | null, enabled: boolean) =>
-  useQuery({ queryKey: ['identity', sid], queryFn: ({ signal }) => api.identity(sid!, signal), enabled: !!sid && enabled });
+export const useModelChoices = (sid: string | null, enabled: boolean) =>
+  useQuery({ queryKey: ['model-choices', sid], queryFn: ({ signal }) => api.modelChoices(sid!, signal), enabled: !!sid && enabled });
 
-export const useTranscript = (sid: string | null, enabled: boolean, n = 30) =>
-  useQuery({ queryKey: ['transcript', sid, n], queryFn: ({ signal }) => api.transcript(sid!, n, signal), enabled: !!sid && enabled });
+/** The project's workspace listing, fetched while the composer asks for a path (again once stale); shares the IDE's cache. */
+export const useWorkspaceTree = (sid: string | null, enabled: boolean) =>
+  useQuery({
+    queryKey: ['workspace-tree', sid, `project:${sid}`],
+    queryFn: ({ signal }) => workspaceApi.tree(sid!, `project:${sid}`, signal),
+    enabled: !!sid && enabled,
+    staleTime: 30_000,
+    retry: false,
+  });
 
 export const useArtifacts = (sid: string | null, enabled = true) =>
   useQuery({
     queryKey: ['artifacts', sid],
     queryFn: ({ signal }) => api.artifacts(sid!, signal),
     enabled: !!sid && enabled,
-    refetchInterval: enabled ? ARTIFACTS_POLL_MS : false,
   });
 
 export const useArtifact = (
   sid: string | null,
   path: string | null,
   version: string | number | null = null,
+  delivery?: string,
 ) =>
   useQuery({
-    queryKey: ['artifact', sid, path, version],
-    queryFn: ({ signal }) => api.artifact(sid!, path!, signal),
+    queryKey: ['artifact', sid, path, version, delivery],
+    queryFn: ({ signal }) => api.artifact(sid!, path!, signal, delivery),
     enabled: !!sid && !!path,
+    retry: delivery ? false : undefined,
     // The Reviewer edits this same file every round. Keep an open opinion
     // current without remounting the page or reloading PDF previews.
-    refetchInterval: (query) => path && /(?:^|[\\/])REVIEW\.md$/i.test(path)
+    refetchInterval: (query) => !delivery && path && /(?:^|[\\/])REVIEW\.md$/i.test(path)
       && !isAuthenticationError(query.state.error) ? 2_000 : false,
   });
 
-export const useGitDiff = (sid: string | null, enabled = true) =>
+export const useBacklogItem = (sid: string | null, itemId: string | null, letter?: string) =>
   useQuery({
-    queryKey: ['git-diff', sid],
-    queryFn: ({ signal }) => api.gitDiff(sid!, signal),
-    enabled: !!sid && enabled,
-    refetchInterval: enabled ? GIT_DIFF_POLL_MS : false,
-  });
-
-export const useBacklogItem = (sid: string | null, itemId: string | null) =>
-  useQuery({
-    queryKey: ['backlog-item', sid, itemId],
-    queryFn: ({ signal }) => api.backlogItem(sid!, itemId!, signal),
+    queryKey: letter ? ['backlog-item', sid, itemId, letter] : ['backlog-item', sid, itemId],
+    queryFn: ({ signal }) => letter ? api.backlogItem(sid!, itemId!, signal, letter) : api.backlogItem(sid!, itemId!, signal),
     enabled: !!sid && !!itemId,
   });
 
 /* --------------------------------------------------------------- mutations */
 
-export function useProjectActions(sid: string | null, commandRevision?: number) {
+export function useProjectActions(sid: string | null) {
   const qc = useQueryClient();
   const invalidateProject = (targetSid: string | null) => {
     qc.invalidateQueries({ queryKey: ['snapshot', targetSid] });
-    qc.invalidateQueries({ queryKey: ['status', targetSid] });
     qc.invalidateQueries({ queryKey: ['projects'] });
     qc.invalidateQueries({ queryKey: ['backlog-item', targetSid] });
   };
   const invalidate = () => invalidateProject(sid);
   return {
-    addTask: useMutation({ mutationFn: (text: string) => api.addTask(sid!, text), onSuccess: invalidate }),
-    nudge: useMutation({ mutationFn: (text: string) => api.nudge(sid!, text) }),
-    note: useMutation({ mutationFn: (text: string) => api.note(sid!, text) }),
-    startDaemon: useMutation({ mutationFn: () => api.startDaemon(sid!, commandRevision), onSuccess: invalidate }),
-    stopDaemon: useMutation({ mutationFn: (drain: boolean) => api.stopDaemon(sid!, drain, commandRevision), onSuccess: invalidate }),
-    forceStopDaemon: useMutation({ mutationFn: () => api.stopDaemon(sid!, false, commandRevision, true), onSuccess: invalidate }),
+    startDaemon: useMutation({ mutationFn: () => api.startDaemon(sid!), onSuccess: invalidate }),
+    stopDaemon: useMutation({ mutationFn: () => api.stopDaemon(sid!), onSuccess: invalidate }),
     updateProject: useMutation({
       mutationFn: (input: { sid: string; name: string }) =>
         api.updateProject(input.sid, input.name),
@@ -154,227 +171,16 @@ export function useProjectActions(sid: string | null, commandRevision?: number) 
       mutationFn: () => api.deleteProject(sid!),
       onSuccess: async () => {
         const deletedSid = sid;
+        qc.setQueryData<ProjectIndex>(['projects'], current => current && ({
+          ...current, projects: current.projects.filter(project => project.id !== deletedSid),
+        }));
         if (deletedSid) {
           const belongsToDeletedProject = (query: { queryKey: readonly unknown[] }) =>
             query.queryKey.some((part) => part === deletedSid);
           await qc.cancelQueries({ predicate: belongsToDeletedProject });
-          qc.removeQueries({ predicate: belongsToDeletedProject });
         }
         await qc.invalidateQueries({ queryKey: ['projects'] });
       },
     }),
-    disposeBacklog: useMutation({
-      mutationFn: (a: { id: string; op: 'done' | 'skip' | 'rm' }) => api.disposeBacklog(sid!, a.id, a.op),
-      onSuccess: invalidate,
-    }),
-    stopBacklog: useMutation({
-      mutationFn: (id: string) => api.stopBacklog(sid!, id),
-      onSuccess: invalidate,
-    }),
-    setContinuous: useMutation({
-      mutationFn: (a: { enabled: boolean; objective?: string }) =>
-        api.setContinuous(sid!, a.enabled, a.objective ?? ''),
-      onSuccess: invalidate,
-    }),
-  };
-}
-
-/* ------------------------------------------------------- live event stream */
-
-const MAX_EVENTS = 2_000;
-
-type StreamState = { sid: string | null; events: EventMsg[]; seen: Set<string> };
-type StreamAction =
-  | { kind: 'seed'; sid: string; events: EventMsg[] }
-  | { kind: 'push'; sid: string; ev: EventMsg }
-  | { kind: 'push-many'; sid: string; events: EventMsg[] }
-  | { kind: 'reset'; sid: string | null };
-
-export function streamReducer(state: StreamState, action: StreamAction): StreamState {
-  if (action.kind === 'reset') {
-    return { sid: action.sid, events: [], seen: new Set() };
-  }
-  if (action.sid !== state.sid) return state;
-  if (action.kind === 'seed') {
-    const seen = new Set<string>();
-    const events: EventMsg[] = [];
-    [...action.events, ...state.events].forEach((ev) => {
-      const k = eventKey(ev);
-      if (!seen.has(k)) {
-        seen.add(k);
-        events.push(ev);
-      }
-    });
-    const retained = events.slice(-MAX_EVENTS);
-    return {
-      sid: state.sid,
-      events: retained,
-      seen: new Set(retained.map((ev) => eventKey(ev))),
-    };
-  }
-  // Live provider streams may deliver many fragments in one display frame.
-  // Clone the retained window once per batch rather than once per event so the
-  // whole React cockpit does not rerender for every protocol fragment.
-  const incoming = action.kind === 'push' ? [action.ev] : action.events;
-  let events: EventMsg[] | null = null;
-  let seen: Set<string> | null = null;
-  for (const ev of incoming) {
-    const currentSeen = seen ?? state.seen;
-    const k = eventKey(ev);
-    if (currentSeen.has(k)) continue;
-    if (!events || !seen) {
-      events = [...state.events];
-      seen = new Set(state.seen);
-    }
-    seen.add(k);
-    events.push(ev);
-  }
-  if (!events || !seen) return state;
-  if (events.length > MAX_EVENTS) {
-    const removed = events.splice(0, events.length - MAX_EVENTS);
-    removed.forEach((ev) => seen.delete(eventKey(ev)));
-  }
-  return { sid: state.sid, events, seen };
-}
-
-export interface StreamHandle {
-  events: EventMsg[];
-  connected: boolean;
-}
-
-// Twenty-five visual updates per second is ample for a readable event stream
-// and leaves WebView2 time for typing, scrolling, layout and native chrome.
-export const STREAM_RENDER_BATCH_MS = 40;
-
-const ARTIFACT_REFRESH_EVENT_TYPES = new Set([
-  'manager.live_view.updated',
-  'round.review.completed',
-  'life.mission.completed',
-]);
-
-/** Return a stable key when a streamed event can change the right-side preview.
- * Polling remains a low-frequency safety net; this key drives the immediate path.
- */
-export function artifactRefreshEventKey(events: EventMsg[]): string {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i];
-    const type = String(event.type ?? '');
-    if (
-      ARTIFACT_REFRESH_EVENT_TYPES.has(type)
-      || (type === 'engineer.progress' && event.kind === 'file_change')
-    ) {
-      return eventKey(event);
-    }
-  }
-  return '';
-}
-
-const SNAPSHOT_REFRESH_EVENT_TYPES = new Set([
-  'life.operator_question.pending',
-  'life.operator_question.answered',
-  'life.planner.task_added',
-  'life.planner.verdict',
-  'life.mission.started',
-  'life.mission.completed',
-  'life.mission.failed',
-  'round.review.completed',
-]);
-
-/** Return a stable key when live state changed in a way the snapshot owns. */
-export function snapshotRefreshEventKey(events: EventMsg[]): string {
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i];
-    if (SNAPSHOT_REFRESH_EVENT_TYPES.has(String(event.type ?? ''))) {
-      return eventKey(event);
-    }
-  }
-  return '';
-}
-
-/** Subscribe to a project's live event feed: REST replay seed + WS tail with
- *  auto-reconnect. Dedupes by event key so reconnect backfill never doubles. */
-export function useEventStream(sid: string | null, reconnectKey = 0): StreamHandle {
-  const [browserOnline, setBrowserOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine !== false);
-  useEffect(() => {
-    const sync = () => setBrowserOnline(navigator.onLine !== false);
-    window.addEventListener('online', sync);
-    window.addEventListener('offline', sync);
-    sync();
-    return () => { window.removeEventListener('online', sync); window.removeEventListener('offline', sync); };
-  }, []);
-  const [state, dispatch] = useReducer(streamReducer, {
-    sid: null,
-    events: [],
-    seen: new Set<string>(),
-  });
-  const [connection, setConnection] = useState({
-    sid: null as string | null,
-    connected: false,
-  });
-  const sidRef = useRef(sid);
-  sidRef.current = sid;
-
-  useEffect(() => {
-    dispatch({ kind: 'reset', sid });
-    setConnection({ sid, connected: false });
-    if (!sid) return;
-    let cancelled = false;
-    const controller = new AbortController();
-    let pendingEvents: EventMsg[] = [];
-    let flushTimer: number | undefined;
-    const flushEvents = () => {
-      flushTimer = undefined;
-      if (cancelled || sidRef.current !== sid || pendingEvents.length === 0) {
-        pendingEvents = [];
-        return;
-      }
-      const events = pendingEvents;
-      pendingEvents = [];
-      dispatch({ kind: 'push-many', sid, events });
-    };
-
-    // seed the last window over REST so the feed is populated instantly
-    api
-      .events(sid, 120, controller.signal)
-      .then((evs) => {
-        if (!cancelled && sidRef.current === sid) {
-          dispatch({ kind: 'seed', sid, events: evs });
-        }
-      })
-      .catch(() => {});
-
-    const close = openStream(sid, (ev) => {
-      if (!cancelled && sidRef.current === sid) {
-        pendingEvents.push(ev);
-        if (flushTimer === undefined) {
-          flushTimer = window.setTimeout(flushEvents, STREAM_RENDER_BATCH_MS);
-        }
-      }
-    }, {
-      replay: 40,
-      onOpen: () => {
-        if (!cancelled && sidRef.current === sid) {
-          setConnection({ sid, connected: true });
-        }
-      },
-      onClose: () => {
-        if (!cancelled && sidRef.current === sid) {
-          setConnection({ sid, connected: false });
-        }
-      },
-    });
-    return () => {
-      cancelled = true;
-      controller.abort();
-      if (flushTimer !== undefined) window.clearTimeout(flushTimer);
-      pendingEvents = [];
-      close();
-    };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sid, reconnectKey]);
-
-  return {
-    events: state.sid === sid ? state.events : [],
-    connected: browserOnline && connection.sid === sid && connection.connected,
   };
 }

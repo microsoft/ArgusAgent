@@ -1,6 +1,6 @@
+import type { ConversationPage, UploadedAttachment } from '@argus/contracts';
 /**
- * Browser client for the argus webapi — same surface as the terminal client
- * (frontend/tui/src/api.ts) but using the browser fetch + native WebSocket.
+ * Browser client for the argus webapi, using fetch and server-sent events for streams.
  * URLs are relative so Vite proxies /api in dev and the API serves it in prod.
  */
 
@@ -9,308 +9,79 @@ import type {
   BacklogItem,
   Daemon,
   EventMsg,
-  GitDiffView,
   ProjectRow,
-  ProjectCostRow,
-  ProgressSourceRef,
-  RequestUsage,
-  Role,
   Snapshot,
-  VerticalAction,
-  VerticalManageResult,
-  VerticalOperation,
-  VerticalsPayload,
 } from '../../core/src/types';
 import { ApiError, ensureResponseOk } from '../../core/src/http';
-import { readerPreview, type ReaderPreview } from './map/copyMode';
-import { observePageRelease, requireCurrentPage } from './lib/pageUpdate';
 import {
   requireCompatibleApiMeta,
   requireSnapshotContract,
   type ApiMeta,
 } from '../../core/src/protocol';
 import type { ResourceStatus } from '../../core/src/resourceStatus.generated';
+import {
+  attachmentMime, type AttachmentLimits,
+} from './lib/attachments';
 
 export type {
   ArtifactInfo,
   BacklogItem,
-  CostControlSnapshot,
   Daemon,
   EventMsg,
-  GitDiffView,
   ProjectRow,
-  ProjectCostRow,
-  RequestUsage,
   Role,
   Snapshot,
   UsageSummary,
-  VerticalAction,
-  VerticalCatalogStatus,
-  VerticalKind,
-  VerticalManageResult,
-  VerticalOperation,
-  VerticalRow,
-  VerticalsPayload,
 } from '../../core/src/types';
 export type { ResourceStatus } from '../../core/src/resourceStatus.generated';
 
-/** Advertised by GET /api/meta once the backend serves the vertical store. */
-export const VERTICAL_STORE_CAPABILITY = 'verticals.store.v1';
+/** A command running in the project's folder that writes to a log there or holds a GPU (GET /api/system/experiments). */
+export interface Experiment {
+  pid: number; command: string; seconds: number;
+  /** nvidia-smi's index of each GPU its processes hold. */
+  gpus: string[];
+  /** Its output file, relative to the project folder. */
+  log: string | null; log_age_seconds: number | null; tail: string[];
+}
 
-export type SkillScope = 'global' | 'vertical' | 'project';
+
 export interface SkillLibraryItem {
   library: string;
-  scope: SkillScope;
-  vertical: string;
-  source: 'bundled' | 'shared' | 'project' | 'native';
+  source: 'bundled' | 'store' | 'shared';
+  version?: string;
   path: string;
   name: string;
   description: string;
-  role: string;
-  is_default: boolean;
   updated_at: number | null;
+  /** A team skill's offer to the store: null when none was made. */
+  contribution?: SkillContribution | null;
+}
+/** The operator's offer of a team skill to the store, and the host's answer: the pull request's `url`, or an `error`, at `submitted_at`. */
+export interface SkillContribution {
+  name: string; version: string; requested_at: number; submitted_at?: number; url?: string; error?: string;
 }
 export interface SkillCatalog {
-  scopes: SkillScope[];
   items: SkillLibraryItem[];
-  verticals: string[];
-  active_vertical: string;
-  errors: string[];
+}
+export interface StorePack {
+  name: string; version: string; description: string; description_zh?: string;
+  needs: string[]; requires: string[]; installed_version: string | null;
 }
 export interface SkillDocument {
-  name: string;
-  description: string;
   content: string;
-  markdown: string;
-  path: string;
-  source: SkillLibraryItem['source'];
-  scope: SkillScope;
-  vertical: string;
-  role: string;
 }
 
-/** One page of the project's shared Wiki, listed newest-first by the host. */
-export interface WikiPageSummary {
-  path: string;
-  title: string;
-  description: string;
-  updated_at: number;
-}
-/** The project Wiki as the host sees it: absent, or INDEX.md plus its pages. */
-export type WikiOverview =
-  | { exists: false }
-  | { exists: true; root: string; index_markdown: string; pages: WikiPageSummary[] };
-/** One Wiki page body; the host caps the Markdown and flags the cut. */
-export interface WikiPageDocument {
-  path: string;
-  title: string;
-  description?: string;
-  /** Page body without the front matter, when the host provides it. */
-  content?: string;
-  markdown: string;
-  truncated: boolean;
-  updated_at: number;
-}
-
-/** Where a knowledge page lives: shared by everyone, by one vertical, or kept by one project. */
-export type WikiScope = 'private' | 'global' | 'vertical' | 'project';
-export type LearningChannel = 'knowledge' | 'skills' | 'preferences';
-export interface LearningJob {
-  id: string;
-  status: 'queued' | 'running' | 'completed' | 'unchanged' | 'failed';
-  created: number;
-  updated: number;
-  attempts: number;
-  retryable?: boolean;
-  outcome: {
-    counts?: Record<LearningChannel, number>;
-    items?: { channel: LearningChannel; title: string; scope: string; path: string }[];
-    reason?: string;
-  };
-}
-export interface LearningState { jobs: LearningJob[]; pending: number; revision: number }
-/** What a knowledge page is: a fact, a lesson from reflection, a survey distilled after an answer, a set of principles, or a plain page. */
-export type WikiPageKind = 'fact' | 'lesson' | 'survey' | 'principles' | 'note' | 'profile' | 'page';
-/** One knowledge page flattened across libraries, newest first; the host adds scope, vertical and root. */
-export interface WikiLibraryItem {
-  scope: WikiScope;
-  vertical: string;
-  root: string;
-  path: string;
-  title: string;
-  description: string;
-  updated_at: number;
-  /** Front-matter kind; the host falls back to "page" when a page names none. */
-  kind: WikiPageKind | string;
-  /** Where the page came from, e.g. "<project>/<mission>" or "chat/<session>"; empty when unknown. */
-  source: string;
-  /** ISO date the page was written; empty when unknown. */
-  created: string;
-  /** How many times the host handed this page to a role as recalled knowledge. */
-  reuse_count: number;
-}
-/** One knowledge library (global, one vertical, or the project): INDEX.md plus its pages. */
-export interface WikiLibrary {
-  scope: WikiScope;
-  vertical: string;
-  root: string;
-  index_markdown: string;
-  pages: WikiPageSummary[];
-  /** The library's principles.md, compiled from repeated lessons; null until there is one. */
-  principles?: string | null;
-  /** The operator's living profile (private scope only); null until Argus has written one. */
-  profile?: string | null;
-}
-/** Every knowledge library the host can see for the given project, plus the flattened page list. */
-export interface WikiCatalog {
-  scopes: WikiScope[];
-  libraries: WikiLibrary[];
-  items: WikiLibraryItem[];
-  verticals: string[];
-  active_vertical: string;
-  errors: string[];
-}
-/** One knowledge page: body without the front matter, raw text capped by the host. */
-export interface WikiDocument {
-  scope: WikiScope;
-  vertical: string;
-  path: string;
-  title: string;
-  description: string;
-  content: string;
-  markdown: string;
-  truncated: boolean;
-  updated_at: number;
-}
-
-/** One line of the host's knowledge journal: something learned, recalled into a prompt, or promoted to a shared level. */
-export type KnowledgeEventKind = 'learned' | 'recalled' | 'promoted';
+/** A changed file in the team's skill library. */
 export interface KnowledgeEvent {
   ts: number;
-  kind: KnowledgeEventKind;
-  scope: WikiScope;
-  vertical: string;
-  /** Page path relative to its library root, e.g. "pages/lessons/20260917-torch-search.md" or "principles.md". */
   path: string;
   title: string;
-  source_project: string;
-  mission_id: string;
-  role: string;
-  page_kind: string;
-  note: string;
 }
-/** The knowledge journal, newest first. */
+/** Changed files, newest first. */
 export interface KnowledgeFeed {
   events: KnowledgeEvent[];
 }
 
-/** Status the host derived for one method component from the spec tests carrying its marker. */
-export type ResearchMethodComponentStatus = 'proven' | 'contradicted' | 'partial' | 'untested' | 'unchecked';
-/** One spec test joined to a component through its marker; outcome is null until the host has run it. */
-export interface ResearchMethodTest {
-  id: string;
-  kind: string;
-  outcome: string | null;
-}
-/** One component of the hand-written card; component/prescribes/notes are the agent's text, status/tests are derived. */
-export interface ResearchMethodComponent {
-  component: string;
-  prescribes: string;
-  notes: string;
-  status: ResearchMethodComponentStatus;
-  tests: ResearchMethodTest[];
-}
-/** A third_party/ clone or installed package the project's own code imports, found by the host's import scan. */
-export interface ResearchMethodReusedCode {
-  name: string;
-  kind: 'third_party' | 'package';
-  revision_or_version: string;
-  remote: string;
-  modules: string[];
-  imported_from: string[];
-}
-/** A value read from a run config file; `why` is the Engineer's `# why:` comment, `previous` the last snapshot when changed. */
-export interface ResearchMethodHyperparameter {
-  key: string;
-  value: string;
-  file: string;
-  why: string;
-  changed: boolean;
-  previous: string | null;
-}
-/** One git history entry touching the method. */
-export interface ResearchMethodChange {
-  when: string;
-  summary: string;
-  files: string[];
-}
-/** The latest host-run check round joined into the card. */
-export interface ResearchMethodChecks {
-  round_index: number;
-  ran_at: number;
-  exit_code: number | null;
-  counts: Record<string, number>;
-}
-/**
- * A research project's method card: the hand-written METHOD.md plus what the
- * host derived from code, tests, config files and git at zero model cost.
- */
-export type ResearchMethod =
-  | { exists: false; error?: string }
-  | {
-    exists: true;
-    path: string;
-    /** METHOD.md mtime: epoch seconds or an ISO-8601 string; null when it could not be read. */
-    updated_at: number | string | null;
-    title: string;
-    /** First paragraph after the H1. */
-    statement: string;
-    markdown: string;
-    truncated: boolean;
-    components: ResearchMethodComponent[];
-    /** Components that carry test markers but are not named in the card. */
-    unlisted_components?: string[];
-    protocol: string;
-    falsifiers: string;
-    reused_code: ResearchMethodReusedCode[];
-    hyperparameters: ResearchMethodHyperparameter[];
-    change_log: ResearchMethodChange[];
-    checks: ResearchMethodChecks | null;
-  };
-
-export interface JournalEntry {
-  id: string;
-  ts: number;
-  kind: string;
-  title: string;
-  summary: string;
-  tags: string[];
-  cost_usd?: number;
-  extra?: Record<string, unknown>;
-}
-export interface StatusView {
-  identity: string;
-  backlog_pending: BacklogItem[];
-  pending_questions: Array<Record<string, unknown>>;
-  journal: JournalEntry[];
-  continuous: { enabled: boolean; objective: string; done_reason?: string; done_at?: string };
-  inbox_pending: number;
-  daemon: Daemon;
-  roles: Role[];
-  active_role: string | null;
-  request_usage?: RequestUsage;
-}
-export interface DoctorCheck {
-  name: string;
-  ok: boolean;
-  detail: string;
-  fix: string;
-}
-export interface DoctorReport {
-  checks: DoctorCheck[];
-  recommended: DoctorCheck | null;
-  log_tail: string;
-}
 export interface ConfigRole {
   role: string;
   backend: string;
@@ -327,61 +98,51 @@ export interface ConfigKnob {
   group: string;
   value: string;
   source: string;
+  /** What config.json holds for this knob, even when the environment shadows it. */
+  saved?: string;
   default: string;
   doc: string;
 }
 export interface ConfigSnapshot {
   schema_version: number;
-  trial_mode?: boolean;
   generated_at_utc: string;
   roles: ConfigRole[];
   operator_knobs: ConfigKnob[];
-  /** Models the quick picker offers: the harness catalog, models that answered here recently, the current knobs. */
-  model_options?: Array<{ model: string; source: 'catalog' | 'seen' | 'current'; last_used_at?: number }>;
   how_to_change: string[];
+  /** Every backend there is, by its name for the page. */
+  backends?: Record<string, string>;
 }
-export interface AdvisorConfig {
-  schema_version: number;
-  enabled: boolean;
-  backend: string;
+export interface SetupStatus {
+  backends: { backend: string; installed: boolean; version: string | null; detail: string }[];
+  sandbox: { bubblewrap: boolean; platform: string };
+  mobile_origins: string[];
+}
+/** One model the backend offers: whether it is the backend's default, and its price. */
+export interface ModelChoice {
   model: string;
-  effort: string;
-  timeout_seconds: number;
-  max_calls_per_turn: number;
-  max_evidence_bytes: number;
+  default: boolean;
+  /** USD per million tokens; null when the price table does not list the model. */
+  price: { input: number; output: number } | null;
 }
-export interface AdvisorSettings {
-  saved: AdvisorConfig;
-  config: AdvisorConfig;
-  overridden_fields: string[];
-  supported_backends: string[];
-  model_options?: Array<{ backend: string; model: string }>;
+export interface ModelChoices {
+  backend: string;
+  options: ModelChoice[];
 }
-export interface Turn {
-  ts: number;
-  role: string; // "operator" | "argus"
-  text: string;
-  message_id?: string;
-  mission_result?: boolean;
-  item_id?: string;
-  success?: boolean;
-  summary?: string;
-  delivery_id?: string;
-  delivery?: unknown;
+export interface ModelProbeResult {
+  model: string;
+  ok: boolean;
+  error: string;
+  duration_ms: number;
 }
 export interface ProjectIndex {
   projects: ProjectRow[];
   local_cwd: string;
 }
-export interface ProjectCostIndex {
-  projects: ProjectCostRow[];
-  generated_at: number;
-}
-export interface PlanPreview {
-  steps: Array<{ title: string; detail?: string }>;
-  notes: string[];
-  error: string;
-}
+/** The list on connection, list rows as they change, and snapshots only for the selected project. */
+export type ProjectState =
+  | ({ type: 'projects' } & ProjectIndex)
+  | { type: 'project'; id: string; row: ProjectRow | null }
+  | { type: 'snapshot'; id: string; snapshot: Snapshot };
 /** A Manager-authored restatement of an operator draft (see the rewrite button). */
 export interface PromptRewrite {
   original: string;
@@ -389,27 +150,10 @@ export interface PromptRewrite {
   changes: string[];
   questions: string[];
   error: string;
+  error_code?: string;
 }
-export interface UploadedAttachment {
-  attachment_id: string;
-  relative_path: string;
-  original_name: string;
-  stored_name: string;
-  mime: string;
-  size_bytes: number;
-}
-export interface MessageAttachmentRef {
-  attachment_id: string;
-}
-export interface ContinuousUpdateResult {
-  ok: boolean;
-  daemon?: {
-    rc?: number;
-    command_status?: string;
-    error?: string;
-    admission_required?: boolean;
-  };
-}
+export type { UploadedAttachment } from '@argus/contracts';
+export type MessageAttachmentRef = UploadedAttachment;
 /** Operator-owned message category; Task skips only the category classifier. */
 export type MessageRouteOverride = 'auto' | 'chat' | 'task';
 export interface AttachmentUploadResponse {
@@ -420,46 +164,29 @@ export interface AttachmentUploadResponse {
     max_total_bytes: number;
   };
 }
-export interface TrashEntry {
-  trash_id: string;
-  sid: string;
-  label: string;
-  launch_cwd: string;
-  trash_path: string;
-  trashed_at: number;
+export interface AttachmentUploadProgress {
+  name: string;
+  index: number;
+  count: number;
+  loaded: number;
+  total: number;
+  phase: 'uploading' | 'validating' | 'ready' | 'retrying';
 }
-export interface MetricsSnapshot {
-  schema_version?: number;
-  slo?: { status?: string; [key: string]: unknown };
-  web?: Record<string, unknown>;
-  provider?: Record<string, unknown>;
-  daemon_commands?: Record<string, unknown>;
-  event_validation_failures?: number;
-  cost_control?: Record<string, unknown>;
-  [key: string]: unknown;
+export interface AttachmentUploadOptions {
+  ready?: UploadedAttachment[];
+  completed?: Map<File, UploadedAttachment>;
+  onUploaded?: (file: File, attachment: UploadedAttachment) => void;
+  onProgress?: (progress: AttachmentUploadProgress) => void;
+  onCleanupError?: (error: unknown) => void;
 }
-export interface SourceUpdateStatus {
-  schema_version: number;
-  state: 'idle' | 'checking' | 'available' | 'current' | 'updating' | 'succeeded' | 'failed';
-  phase: string;
-  running: boolean;
-  source_root: string;
-  upstream: string;
-  current_revision: string;
-  upstream_revision: string;
-  branch: string;
-  dirty: boolean | null;
-  can_update: boolean;
-  update_available: boolean | null;
-  changed: boolean;
-  restart_required: boolean;
-  message: string;
-  error: string;
-  started_at: number | null;
-  checked_at: number | null;
-  updated_at: number;
+interface AttachmentUploadState {
+  attachment_id: string;
+  offset: number;
+  size_bytes: number;
+  complete: boolean;
+  attachment?: UploadedAttachment;
 }
-
+const pendingUploads = new WeakMap<File, Map<string, string>>();
 const TOKEN_KEY = 'argus_web_token';
 let inMemoryToken: string | null = null;
 
@@ -499,6 +226,31 @@ export function adoptTokenFromUrl(): void {
   }
 }
 
+/** Open the page again with a pasted token, which `adoptTokenFromUrl` keeps, if the server takes
+ * it; whether it did. */
+export async function pairWithToken(credential: string): Promise<boolean> {
+  const response = await fetch('/api/meta', { headers: { Authorization: `Bearer ${credential}` } });
+  await ensureResponseOk(response, 'GET', '/api/meta');
+  if (!(await response.json() as ApiMeta).authentication?.authenticated) return false;
+  const page = new URL(window.location.href);
+  page.searchParams.set('token', credential);
+  window.location.replace(page);
+  return true;
+}
+
+/** Forget this browser's token and open the page again, unpaired: the server holds no session to end. */
+export function signOut(): void {
+  inMemoryToken = null;
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Nothing was kept there.
+  }
+  window.location.reload();
+}
+
+export const holdsToken = (): boolean => Boolean(token());
+
 const token = (): string | null => {
   if (inMemoryToken) return inMemoryToken;
   try {
@@ -514,9 +266,12 @@ export function authHeaders(): Record<string, string> {
   return t ? { Authorization: `Bearer ${t}` } : {};
 }
 
-/** Shared bearer value for non-HTTP transports such as project WebSockets. */
-export function authToken(): string {
-  return token() ?? '';
+/** Use this browser's existing bearer credential in the phone's first page load. */
+export function mobilePairingUrl(origin: string): string {
+  const url = new URL('/', origin);
+  const credential = token();
+  if (credential) url.searchParams.set('token', credential);
+  return url.href;
 }
 
 const API_META_TIMEOUT_MS = 8_000;
@@ -563,12 +318,6 @@ async function fetchArgus(path: string, init: RequestInit): Promise<Response> {
     // outage. Preserve it so unmount/navigation cannot raise a false alarm.
     if (init.signal?.aborted) throw error;
     throw new LocalArgusUnavailableError(String(init.method ?? 'GET'), path);
-  }
-  if (response.ok) {
-    observePageRelease(response.headers.get('X-Argus-Release'));
-    // Do not decode a newer snapshot with the old UI schema. Mutation
-    // receipts still belong to their accepted request and must be delivered.
-    if (!init.method || init.method === 'GET') requireCurrentPage();
   }
   return response;
 }
@@ -624,15 +373,6 @@ export async function requestWithTimeout<T>(
   }
 }
 
-/** Bound connection establishment for callers that consume the body later. */
-export function fetchWithTimeout(
-  path: string,
-  init: RequestInit,
-  timeoutMs: number,
-): Promise<Response> {
-  return requestWithTimeout(path, init, timeoutMs, (response) => response);
-}
-
 async function getJson<T>(
   path: string,
   signal?: AbortSignal,
@@ -655,7 +395,6 @@ async function postResponse(
   body?: unknown,
   signal?: AbortSignal,
 ): Promise<Response> {
-  requireCurrentPage();
   const r = await fetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -663,7 +402,6 @@ async function postResponse(
     signal,
   });
   await ensureResponseOk(r, 'POST', path);
-  observePageRelease(r.headers.get('X-Argus-Release'));
   return r;
 }
 
@@ -675,21 +413,75 @@ async function postJson<T = Record<string, unknown>>(
   return (await (await postResponse(path, body, signal)).json()) as T;
 }
 
-async function postMultipart<T>(
+async function uploadRequest<T>(
+  method: string,
   path: string,
-  body: FormData,
+  body?: Blob | Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<T> {
-  requireCurrentPage();
-  const r = await fetch(path, {
-    method: 'POST',
-    headers: authHeaders(),
-    body,
+  return requestWithTimeout(path, {
+    method,
+    headers: {
+      ...authHeaders(),
+      ...(body === undefined ? {} : { 'Content-Type': body instanceof Blob ? 'application/octet-stream' : 'application/json' }),
+    },
+    body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
     signal,
+  }, method === 'DELETE' ? 5_000 : 120_000, async response => {
+    await ensureResponseOk(response, method, path);
+    return await response.json() as T;
   });
-  await ensureResponseOk(r, 'POST', path);
-  observePageRelease(r.headers.get('X-Argus-Release'));
-  return (await r.json()) as T;
+}
+
+function uploadSmallAttachments(
+  path: string, files: File[], signal?: AbortSignal,
+  onProgress?: AttachmentUploadOptions['onProgress'],
+): Promise<AttachmentUploadResponse> {
+  signal?.throwIfAborted();
+  const xhr = new XMLHttpRequest();
+  const abort = () => xhr.abort();
+  const total = files.reduce((sum, file) => sum + file.size, 0);
+  const progress = (sent: number, phase: AttachmentUploadProgress['phase']) => {
+    let index = 0;
+    while (index < files.length - 1 && sent >= files[index].size) sent -= files[index++].size;
+    const file = files[index];
+    onProgress?.({ name: file.name, index: index + 1, count: files.length,
+      loaded: Math.min(sent, file.size), total: file.size, phase });
+  };
+  return new Promise<AttachmentUploadResponse>((resolve, reject) => {
+    xhr.open('POST', path);
+    xhr.timeout = 120_000;
+    for (const [name, value] of Object.entries(authHeaders())) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && event.total > 0) {
+        progress(Math.floor(total * event.loaded / event.total), 'uploading');
+      }
+    };
+    xhr.upload.onload = () => progress(total, 'validating');
+    xhr.onload = async () => {
+      try {
+        await ensureResponseOk({
+          ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status,
+          statusText: xhr.statusText, text: async () => xhr.responseText,
+        }, 'POST', path);
+        resolve(JSON.parse(xhr.responseText) as AttachmentUploadResponse);
+      } catch (error) { reject(error); }
+    };
+    xhr.onerror = () => reject(new LocalArgusUnavailableError('POST', path,
+      'lost the upload response; completion was not confirmed (no automatic retry)'));
+    xhr.ontimeout = () => reject(new LocalArgusUnavailableError('POST', path,
+      'timed out after 120s; completion was not confirmed (no automatic retry)'));
+    xhr.onabort = () => reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    signal?.addEventListener('abort', abort, { once: true });
+    const body = new FormData();
+    files.forEach(file => body.append('files', file.slice(0, file.size, attachmentMime(file)), file.name));
+    progress(0, 'uploading');
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    xhr.send(body);
+  }).finally(() => signal?.removeEventListener('abort', abort));
 }
 
 export function requireDaemonCommand<T>(result: T): T {
@@ -704,18 +496,16 @@ export function requireDaemonCommand<T>(result: T): T {
 }
 
 async function mutationJson<T>(
-  method: 'PATCH' | 'DELETE',
+  method: 'PATCH' | 'DELETE' | 'PUT',
   path: string,
   body?: unknown,
 ): Promise<T> {
-  requireCurrentPage();
   const r = await fetch(path, {
     method,
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   await ensureResponseOk(r, method, path);
-  observePageRelease(r.headers.get('X-Argus-Release'));
   return (await r.json()) as T;
 }
 
@@ -727,17 +517,8 @@ async function getBlob(path: string, signal?: AbortSignal): Promise<Blob> {
 
 const P = (sid: string, path = '') => `/api/projects/${encodeURIComponent(sid)}${path}`;
 
-/** URL of the served, self-sandboxing preview page for an HTML result. A
- * sandboxed iframe loads it by URL so the delivered site keeps its own styles
- * and scripts; the token rides in the query only when the app itself holds one,
- * since an iframe cannot send an auth header (a hosted portal adds it upstream,
- * and a localhost app needs none). */
-export function previewPageUrl(sid: string, path: string): string {
-  const params = new URLSearchParams({ path });
-  const t = authToken();
-  if (t) params.set('token', t);
-  return P(sid, `/artifact/preview/page?${params.toString()}`);
-}
+const artifactParams = (path: string, delivery?: string) => new URLSearchParams({ path, ...(delivery ? { delivery } : {}) });
+
 export const newRequestId = (): string => globalThis.crypto?.randomUUID?.()
   ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const commandId = newRequestId;
@@ -779,11 +560,7 @@ export function compatibleApiMeta(): Promise<ApiMeta> {
           }
           await ensureResponseOk(response, 'GET', path);
           const payload = await response.json();
-          observePageRelease(payload?.runtime?.release_id);
-          return requireCompatibleApiMeta(
-            payload,
-            (warning) => console.warn(`Argus API compatibility warning: ${warning}`),
-          );
+          return requireCompatibleApiMeta(payload);
         },
       );
       if (meta.authentication?.required && !meta.authentication.authenticated) {
@@ -809,16 +586,11 @@ export interface SSEFrame {
   [k: string]: unknown;
 }
 
-export type ExplanationPhase = 'waiting_for_source' | 'planning' | 'writing' | 'reviewing';
-const EXPLANATION_PHASES = new Set<unknown>(['waiting_for_source', 'planning', 'writing', 'reviewing']);
-
 /** The final ``done`` frame payload — same shape as blocking ``message()``. */
 export interface StreamDone {
   kind?: string;
   reply?: string | null;
   item?: BacklogItem | null;
-  /** Tool steps journaled with the reply (see core/phaseTrail TurnStep). */
-  steps?: unknown;
   [k: string]: unknown;
 }
 
@@ -886,91 +658,44 @@ async function readSSE(
   }
 }
 
-let activeSnapshotPrewarmSid: string | null = null;
-
-/** An explicitly selected preview uses the normal web request and its own cache. */
-function mapCopyPath(source: string, name: string, values: Record<string, string>, sessionId?: string, preview = readerPreview(), foundationId?: string | null): string {
-  const params = new URLSearchParams(values);
-  if (sessionId) params.set('session_id', sessionId);
-  if (preview === 'source-first') params.set('preview', 'true');
-  if (preview === 'learning-path') params.set('preview', 'learning-path');
-  if (preview === 'question-foundation') {
-    params.set('preview', 'question-foundation');
-    if (foundationId) params.set('foundation_id', foundationId);
-  }
-  return `/api/map-copy/${source}/${encodeURIComponent(name)}?${params}`;
-}
-
-/** Both explanation purposes use the same stream and terminal/EOF semantics. */
-async function explanationResponse<T>(path: string, body: unknown, signal?: AbortSignal, onProgress?: (phase: ExplanationPhase) => void): Promise<T> {
-  const response = await postResponse(path, body, signal);
-  let receivedTerminal = false;
-  const terminal = await readSSE(response, 'Explanation stream', frame => {
-    if (frame.type === 'done' || frame.type === 'error') receivedTerminal = true;
-    if (!receivedTerminal && frame.type === 'progress' && EXPLANATION_PHASES.has(frame.phase))
-      onProgress?.(frame.phase as ExplanationPhase);
-  }, signal);
-  if (terminal.type === 'error') {
-    const detail = terminal.error && typeof terminal.error === 'object' ? terminal.error as Record<string, unknown> : undefined;
-    throw new ApiError(String(detail?.message ?? terminal.error ?? 'Explanation failed'),
-      typeof terminal.status === 'number' ? terminal.status : 0, 'POST', path,
-      typeof detail?.code === 'string' ? detail.code : '');
-  }
-  return terminal.result as T;
+export interface ProjectPreference { pinned: boolean; archived: boolean; followup: boolean }
+export interface Edition { version: number; content: string; note: string; created: number }
+export interface SearchResult {
+  sid: string; title: string; kind: 'project' | 'conversation' | 'artifact' | 'edition';
+  snippet: string; text: string; path?: string; version?: number; role?: string;
+  ts?: number; line?: number; message_id?: string; task_id?: string; truncated?: boolean;
 }
 
 export const api = {
-  advisorSettings: (sid: string, signal?: AbortSignal) => getJson<AdvisorSettings>(P(sid, '/advisor/config'), signal),
-  saveAdvisorSettings: (sid: string, config: Partial<Omit<AdvisorConfig, 'schema_version'>>) => postJson<AdvisorSettings>(P(sid, '/advisor/config'), config),
-  liveMap: (sid: string, signal?: AbortSignal, after?: string, selection?: import('./map/incremental').MapSelection) => {
+  credentials: () => getJson<{ names: string[] }>('/api/settings/credentials'),
+  saveCredential: (name: string, value: string) =>
+    mutationJson<{ names: string[] }>('PUT', '/api/settings/credentials', { name, value }),
+  deleteCredential: (name: string) =>
+    mutationJson<{ names: string[] }>('DELETE', `/api/settings/credentials/${encodeURIComponent(name)}`),
+  organization: () => getJson<{ value: Record<string, ProjectPreference>; revision: number }>('/api/browser-state/organization'),
+  organize: (sid: string, field: keyof ProjectPreference, value: boolean) =>
+    postJson<{ value: Record<string, ProjectPreference>; revision: number }>('/api/browser-state/organization', { sid, field, value }),
+  searchHistory: (query: string, signal?: AbortSignal) =>
+    getJson<{ results: SearchResult[]; partial: boolean; errors: string[] }>(`/api/search?q=${encodeURIComponent(query)}`, signal, 30_000),
+  editions: (sid: string, source: string) =>
+    getJson<{ original: string; versions: Edition[] }>(P(sid, `/editions/artifact?source=${encodeURIComponent(source)}`)),
+  saveEdition: (sid: string, value: { source: string; content: string; note?: string; base_version: number }) =>
+    postJson<{ version: number; content: string }>(P(sid, '/editions/artifact'), value),
+  /** What `content` changes in the text result `source` as it is now, as a unified diff. */
+  editionDiff: (sid: string, source: string, content: string) =>
+    postJson<{ diff: string; truncated: boolean }>(P(sid, '/editions/artifact/diff'), { source, content }),
+  liveMap: (sid: string, signal?: AbortSignal, after?: string) => {
     const params = new URLSearchParams();
     if (after) params.set('after', after);
-    if (selection?.mode === 'current') {
-      params.set('since', String(selection.since));
-      params.set('event_since', String(selection.eventSince));
-      if (selection.taskId) params.set('start_task', selection.taskId);
-    }
     return getJson<import('./map/model').Dataset>(P(sid, '/map') + (params.size ? `?${params}` : ''), signal);
   },
-  mapInfo: (sid: string, signal?: AbortSignal) => getJson<import('./map/incremental').MapHistoryInfo>(P(sid, '/map-info'), signal),
-  mapHistory: (sid: string, signal?: AbortSignal, after?: string, taskAfter?: string) => {
-    const params = new URLSearchParams();
-    if (after) params.set('after', after);
-    if (taskAfter) params.set('task_after', taskAfter);
-    return getJson<import('./map/model').Dataset>(P(sid, '/map-history') + (params.size ? `?${params}` : ''), signal);
-  },
-  mapCopy: (source: string, name: string, locale: string, signal?: AbortSignal, sessionId?: string, preview?: ReaderPreview, foundationId?: string | null) => getJson<import('./map/presentation').MapCopy>(mapCopyPath(source, name, { locale }, sessionId, preview, foundationId), signal),
-  /** A short title and a sentence for each task's card. `write` also has the missing ones written. */
-  mapCardWords: (source: string, name: string, body: { tasks: string[]; locale: string; write: boolean }, signal?: AbortSignal, sessionId?: string) =>
-    postJson<import('./map/useMapWords').MapCardWords>(`/api/map-cards/${source}/${encodeURIComponent(name)}${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`, body, signal),
-  /** What the lines between tasks say. `write` also has the missing notes written. */
-  mapLines: (source: string, name: string, body: { pairs: Array<{ source: string; target: string }>; locale: string; write: boolean }, signal?: AbortSignal, sessionId?: string) =>
-    postJson<import('./map/useMapLines').MapLines>(`/api/map-lines/${source}/${encodeURIComponent(name)}${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`, body, signal),
-  /** The explanation a reader is about to ask about, kept at that moment with the step's records. */
-  mapQuestionSource: (sid: string, body: { card_key: string; task_id: string; locale: 'zh-CN' | 'en-US'; preview?: ReaderPreview; foundation_id?: string }, signal?: AbortSignal) =>
-    postJson<ProgressSourceRef>(`/api/map-question-source/project/${encodeURIComponent(sid)}?session_id=${encodeURIComponent(sid)}`,
-      { ...body, preview: body.preview === 'source-first' ? true : body.preview ?? false }, signal),
-  generateMapCopy: (source: string, name: string, body: {cards: import('./map/presentation').CardRequest[]; locale: string; foundation_id?: string}, signal?: AbortSignal, sessionId?: string, preview?: ReaderPreview, onProgress?: (phase: ExplanationPhase) => void): Promise<import('./map/presentation').MapCopy> =>
-    explanationResponse(mapCopyPath(source, name, { stream: 'true' }, sessionId, preview, body.foundation_id), body, signal, onProgress),
-  generateReaderFoundation: (sid: string, body: { request_id: string; question: string; locale: 'zh-CN' | 'en-US'; source_task_id?: string; progress_source?: Pick<ProgressSourceRef, 'source_id'> }, onProgress?: (phase: ExplanationPhase) => void): Promise<ArtifactInfo> =>
-    explanationResponse(P(sid, '/reader-foundation?stream=true'), body, undefined, onProgress),
-  askReaderFoundation: (sid: string, parentId: string, body: { request_id: string; question: string; locale: 'zh-CN' | 'en-US' }, onProgress?: (phase: ExplanationPhase) => void): Promise<ArtifactInfo> =>
-    explanationResponse(P(sid, `/reader-foundation/${encodeURIComponent(parentId)}/question?stream=true`), body, undefined, onProgress),
-  mapDatasets: (signal?: AbortSignal) => getJson<{ datasets: import('./map/model').DatasetSummary[] }>('/api/map-datasets', signal),
-  mapDataset: (id: string, signal?: AbortSignal) => getJson<import('./map/model').Dataset>(`/api/map-datasets/${encodeURIComponent(id)}`, signal),
+  /** One task's recorded trajectory: what each role thought, said, ran and changed. */
+  mapTrace: (sid: string, task: string, signal?: AbortSignal) =>
+    getJson<import('./components/TaskTrace').TaskTraceData>(P(sid, '/map-trace') + `?task=${encodeURIComponent(task)}`, signal),
   meta: compatibleApiMeta,
   projectIndex: async () => {
     await compatibleApiMeta();
     return getJson<ProjectIndex>('/api/projects', undefined, API_LOCAL_READ_TIMEOUT_MS);
-  },
-  listProjects: async () => {
-    await compatibleApiMeta();
-    return getJson<ProjectIndex>('/api/projects', undefined, API_LOCAL_READ_TIMEOUT_MS)
-      .then((result) => result.projects);
-  },
-  projectCosts: async (signal?: AbortSignal) => {
-    await compatibleApiMeta();
-    return getJson<ProjectCostIndex>('/api/projects/costs', signal);
   },
   /** Create a session. The UI arms an optional campaign separately. */
   createDaemon: async (
@@ -987,19 +712,12 @@ export const api = {
       command_id: commandId(),
       expected_revision: expectedRevision,
     };
-    const send = () => fetch(path, {
+    const response = await fetch(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify(body),
       cache: 'no-store',
     });
-    let response = await send();
-    if (
-      response.status === 400
-      && /Invalid HTTP request received/i.test(await response.clone().text())
-    ) {
-      response = await send();
-    }
     await ensureResponseOk(response, 'POST', path);
     const result = (await response.json()) as {
       sid: string;
@@ -1010,6 +728,10 @@ export const api = {
     };
     return requireDaemonCommand(result);
   },
+  /** When Argus wakes the project with the operator's words; a field given replaces that one, null clears it. */
+  setWakes: (sid: string, wakes: {
+    repeat?: { at: string; text: string } | null; every?: { hours: number; text: string } | null; on_rest?: string | null;
+  }) => mutationJson<{ repeat: { at: string; text: string } | null; every: { hours: number; text: string } | null; on_rest: string | null }>('PUT', P(sid, '/wakes'), wakes),
   updateProject: (sid: string, name: string) =>
     mutationJson<{ ok: boolean; sid: string; name: string }>('PATCH', P(sid), { name }),
   deleteProject: (sid: string) =>
@@ -1020,223 +742,229 @@ export const api = {
       workdir: string;
       workdir_preserved: boolean;
     }>('DELETE', P(sid)),
-  snapshot: async (sid: string, signal?: AbortSignal, prewarm = false) => {
+  snapshot: async (sid: string, signal?: AbortSignal) => {
     await compatibleApiMeta();
     const value = await getJson<unknown>(
-      P(sid, `/snapshot?compact=true&events_limit=1${prewarm ? '&prewarm=true' : ''}`),
+      P(sid, '/snapshot'),
       signal,
       API_LOCAL_READ_TIMEOUT_MS,
     );
     return requireSnapshotContract(value);
   },
-  activeSnapshot: async (sid: string, signal?: AbortSignal): Promise<Snapshot> => {
-    const prewarm = activeSnapshotPrewarmSid !== sid;
-    if (prewarm) activeSnapshotPrewarmSid = sid;
-    try {
-      return await api.snapshot(sid, signal, prewarm);
-    } catch (error) {
-      if (prewarm && activeSnapshotPrewarmSid === sid) {
-        activeSnapshotPrewarmSid = null;
-      }
-      throw error;
-    }
-  },
-  prefetchSnapshot: (sid: string, signal?: AbortSignal) =>
-    api.snapshot(sid, signal, false),
-  status: (sid: string, signal?: AbortSignal) =>
-    getJson<StatusView>(P(sid, '/status'), signal),
-  journal: (sid: string, n = 20, signal?: AbortSignal) =>
-    getJson<{ journal: JournalEntry[] }>(P(sid, `/journal?n=${n}`), signal)
-      .then((r) => r.journal),
-  doctor: (sid: string, signal?: AbortSignal) =>
-    getJson<DoctorReport>(P(sid, '/doctor'), signal),
   config: (sid: string, signal?: AbortSignal) =>
     getJson<ConfigSnapshot>(P(sid, '/config'), signal),
-  identity: (sid: string, signal?: AbortSignal) =>
-    getJson<{ identity: string }>(P(sid, '/identity'), signal).then((r) => r.identity),
-  transcript: (sid: string, n = 30, signal?: AbortSignal) =>
-    getJson<{ turns: Turn[] }>(P(sid, `/transcript?n=${n}`), signal)
-      .then((r) => r.turns),
-  events: (sid: string, limit = 80, signal?: AbortSignal) =>
-    getJson<{ events: EventMsg[] }>(
-      P(sid, `/events?limit=${limit}&view=ui`),
-      signal,
-    )
-      .then((r) => r.events),
-  backlogItem: (sid: string, id: string, signal?: AbortSignal) =>
+  modelChoices: (sid: string, signal?: AbortSignal) =>
+    getJson<ModelChoices>(P(sid, '/model-choices'), signal),
+  probeModel: (sid: string, model: string) =>
+    postJson<ModelProbeResult>(P(sid, '/model-choices/probe'), { model }),
+  conversation: (sid: string, before?: number, signal?: AbortSignal) =>
+    getJson<ConversationPage>(P(sid, `/conversation?limit=30${before === undefined ? '' : `&before=${before}`}`), signal),
+  backlogItem: (sid: string, id: string, signal?: AbortSignal, letter?: string) =>
     getJson<{ item: BacklogItem }>(
-      P(sid, `/backlog/${encodeURIComponent(id)}`),
+      P(sid, `/backlog/${encodeURIComponent(id)}${letter ? `?letter=${encodeURIComponent(letter)}` : ''}`),
       signal,
     ).then((r) => r.item),
-  artifacts: (sid: string, signal?: AbortSignal, includeReading = false) =>
-    getJson<{ artifacts: ArtifactInfo[] }>(P(sid, `/artifacts${includeReading ? '?include_reading=true' : ''}`), signal)
+  artifacts: (sid: string, signal?: AbortSignal) =>
+    getJson<{ artifacts: ArtifactInfo[] }>(P(sid, '/artifacts'), signal)
       .then((r) => r.artifacts),
-  artifact: (sid: string, path: string, signal?: AbortSignal) => {
-    const q = new URLSearchParams({ path });
+  artifact: (sid: string, path: string, signal?: AbortSignal, delivery?: string) => {
+    const q = artifactParams(path, delivery);
     return getJson<ArtifactInfo>(P(sid, `/artifact?${q}`), signal);
   },
-  artifactPreview: (sid: string, path: string, signal?: AbortSignal) =>
-    getJson<{ html: string; warnings: string[]; file_count: number; served_page?: boolean }>(
-      P(sid, `/artifact/preview?${new URLSearchParams({ path })}`), signal),
-  artifactBundle: (sid: string, path: string, signal?: AbortSignal) =>
-    getBlob(P(sid, `/artifact/bundle?${new URLSearchParams({ path })}`), signal),
+  artifactPreview: (sid: string, path: string, signal?: AbortSignal, delivery?: string) =>
+    getJson<{ url: string }>(
+      P(sid, `/artifact/preview?${artifactParams(path, delivery)}`), signal),
+  /** One zip of listed results (each path passes the artifact allowlist). */
+  artifactsBundle: async (sid: string, paths: string[], name = '', summary = '', signal?: AbortSignal, delivery?: string) =>
+    (await postResponse(P(sid, '/artifacts/bundle'), { paths, name, summary, ...(delivery ? { delivery } : {}) }, signal)).blob(),
+  artifactBundle: (sid: string, path: string, signal?: AbortSignal, delivery?: string) =>
+    getBlob(P(sid, `/artifact/bundle?${artifactParams(path, delivery)}`), signal),
   artifactBlob: (
     sid: string,
     path: string,
     download = false,
     signal?: AbortSignal,
+    delivery?: string,
   ) => {
-    const q = new URLSearchParams({ path });
+    const q = artifactParams(path, delivery);
     if (download) q.set('download', 'true');
     return getBlob(P(sid, `/artifact/raw?${q}`), signal);
   },
-  gitDiff: (sid: string, signal?: AbortSignal) =>
-    getJson<GitDiffView>(P(sid, '/git-diff'), signal),
-  metrics: (signal?: AbortSignal) =>
-    getJson<MetricsSnapshot>('/api/metrics', signal),
-  sourceUpdateStatus: (signal?: AbortSignal) =>
-    getJson<SourceUpdateStatus>('/api/runtime/source-update', signal),
-  checkSourceUpdate: () =>
-    postJson<SourceUpdateStatus>('/api/runtime/source-update/check'),
-  applySourceUpdate: () =>
-    postJson<SourceUpdateStatus>('/api/runtime/source-update/apply'),
-  resources: (signal?: AbortSignal) =>
-    getJson<ResourceStatus>('/api/system/resources', signal),
-  trash: (query = '', limit = 100, offset = 0, signal?: AbortSignal) => {
-    const params = new URLSearchParams({
-      query,
-      limit: String(limit),
-      offset: String(offset),
-    });
-    return getJson<{ entries: TrashEntry[]; total: number }>(
-      `/api/trash?${params}`,
-      signal,
-    );
-  },
+  artifactRawUrl: (sid: string, path: string, delivery?: string) =>
+    P(sid, `/artifact/raw?${artifactParams(path, delivery)}`),
+  /** A mesh, glTF buffer or texture a registered model references, by the reference as written. */
+  artifactModelAsset: (sid: string, path: string, ref: string, signal?: AbortSignal, delivery?: string) =>
+    getBlob(P(sid, `/artifact/model-asset?${new URLSearchParams({ path, ref, ...(delivery ? { delivery } : {}) })}`), signal),
+  deliveryDiff: (sid: string, change: { path: string; before: string; after: string }, signal?: AbortSignal) =>
+    getJson<{ path: string; available: boolean; diff: string; truncated: boolean }>(
+      P(sid, `/delivery-diff?${new URLSearchParams(change)}`), signal),
+  resources: (sid: string, signal?: AbortSignal) =>
+    getJson<ResourceStatus>(`/api/system/resources?sid=${encodeURIComponent(sid)}`, signal),
+  experiments: (sid: string, signal?: AbortSignal) =>
+    getJson<{ experiments: Experiment[] }>(`/api/system/experiments?sid=${encodeURIComponent(sid)}`, signal),
+  setup: (signal?: AbortSignal) => getJson<SetupStatus>('/api/system/setup', signal),
+  trash: (query = '', offset = 0, signal?: AbortSignal) =>
+    getJson<{ entries: { trash_id: string; sid: string; label: string; launch_cwd: string; trashed_at: number }[]; total: number; offset: number; limit: number }>(
+      `/api/trash?${new URLSearchParams({ query, offset: String(offset) })}`, signal),
   restoreTrash: (trashId: string) =>
     postJson<{ ok: boolean; sid: string }>(`/api/trash/${encodeURIComponent(trashId)}/restore`),
 
-  // Vertical store. Errors keep the service's own sentence in ApiError.detail,
-  // so a 409 such as "used by projects s-…" can be shown on the card as written.
-  verticals: (signal?: AbortSignal) =>
-    getJson<VerticalsPayload>('/api/verticals', signal),
-  refreshVerticalCatalog: () =>
-    postJson<VerticalsPayload>('/api/verticals/catalog/refresh'),
-  manageVertical: (name: string, action: VerticalAction, options: { force?: boolean } = {}) =>
-    postJson<VerticalManageResult>(
-      `/api/verticals/${encodeURIComponent(name)}/manage/${action}`,
-      options.force ? { force: true } : {},
-    ),
-  verticalOperation: (name: string, signal?: AbortSignal) =>
-    getJson<VerticalOperation>(`/api/verticals/${encodeURIComponent(name)}/operation`, signal),
-
-  addTask: (sid: string, text: string) =>
-    postJson<{ item: BacklogItem }>(P(sid, '/tasks'), { text }).then((r) => r.item),
-  abortMission: (sid: string, reason: string) =>
-    postJson<{ requested: boolean; item_id: string | null; message: string }>(
-      P(sid, '/mission/abort'),
-      { reason },
-    ),
-  mapNotes: (sid: string, signal?: AbortSignal) =>
-    getJson<{ notes: import('./map/notes').MapNote[] }>(P(sid, '/map-notes'), signal),
-  addMapNote: (sid: string, body: { node_id: string; text: string; author?: string }) =>
-    postJson<{ note: import('./map/notes').MapNote }>(P(sid, '/map-notes'), body),
-  answerPending: (sid: string, itemId: string, text: string) =>
-    postJson<{
-      answered_item_id: string;
-      resolved: boolean;
-      reply?: string;
-      manager_decision?: string;
-      item?: BacklogItem;
-      daemon?: { rc?: number; error?: string; admission_required?: boolean };
-    }>(
-      P(sid, `/backlog/${encodeURIComponent(itemId)}/answer`),
-      { text },
-    ),
   resolveDecision: (
     sid: string,
     decisionId: string,
     optionId: string,
     note: string,
+    attachments: UploadedAttachment[] = [],
   ) => postJson<{
     resolved: boolean;
     stopped?: boolean;
     reply?: string;
-    daemon?: { rc?: number; error?: string; admission_required?: boolean };
+    daemon?: { rc?: number; error?: string };
   }>(
     P(sid, `/decisions/${encodeURIComponent(decisionId)}/resolve`),
-    { option_id: optionId, note },
+    { option_id: optionId, note, ...(attachments.length ? { attachments } : {}) },
   ),
+  attachmentLimits: (sid: string, signal?: AbortSignal) => getJson<AttachmentLimits>(P(sid, '/attachments/limits'), signal),
   uploadAttachments: async (
     sid: string,
     files: File[],
     signal?: AbortSignal,
-  ) => {
+    options: AttachmentUploadOptions = {},
+  ): Promise<AttachmentUploadResponse> => {
     await compatibleApiMeta();
-    const form = new FormData();
-    files.forEach((file) => form.append('files', file, file.name));
-    return postMultipart<AttachmentUploadResponse>(P(sid, '/attachments'), form, signal);
+    signal?.throwIfAborted();
+    const attachments = [...(options.ready ?? [])];
+    const limits = await api.attachmentLimits(sid, signal);
+    if (![limits.max_count, limits.max_bytes_per_file, limits.max_total_bytes, limits.chunk_bytes]
+      .every(value => Number.isSafeInteger(value) && value > 0)) throw new Error('Invalid attachment upload limits from server');
+    if (files.length + attachments.length > limits.max_count
+      || files.some(file => file.size > limits.max_bytes_per_file)
+      || files.reduce((sum, file) => sum + file.size, attachments.reduce((sum, file) => sum + file.size_bytes, 0)) > limits.max_total_bytes) {
+      throw new Error('Attachments exceed the server file/count/total limits');
+    }
+    const fresh = files.filter(file => !options.completed?.has(file));
+    if (fresh.length === 0) {
+      for (const file of files) {
+        const attachment = options.completed?.get(file);
+        if (!attachment) throw new Error('Missing completed attachment receipt');
+        attachments.push(attachment);
+      }
+      return { attachments, limits };
+    }
+    // Small files share one request; unfinished uploads keep their existing identity.
+    if (fresh.length > 0
+      && fresh.every(file => file.size <= limits.chunk_bytes
+        && !pendingUploads.get(file)?.has(sid))
+      && fresh.reduce((sum, file) => sum + file.size, 0) <= limits.chunk_bytes) {
+      const result = await uploadSmallAttachments(P(sid, '/attachments'), fresh, signal, progress =>
+        options.onProgress?.({ ...progress, index: files.indexOf(fresh[progress.index - 1]) + 1, count: files.length }));
+      if (!Array.isArray(result.attachments) || result.attachments.length !== fresh.length
+        || result.attachments.some((attachment, index) =>
+          !attachment.attachment_id || attachment.size_bytes !== fresh[index].size)) {
+        throw new Error('Server did not return a complete attachment batch');
+      }
+      const received = new Map(fresh.map((file, index) => [file, result.attachments[index]]));
+      for (const [index, file] of files.entries()) {
+        const attachment = options.completed?.get(file) ?? received.get(file);
+        if (!attachment) throw new Error('Server did not return a completed attachment');
+        attachments.push(attachment);
+        if (received.has(file)) options.onUploaded?.(file, attachment);
+        options.onProgress?.({ name: file.name, index: index + 1, count: files.length,
+          loaded: file.size, total: file.size, phase: 'ready' });
+      }
+      signal?.throwIfAborted();
+      return { attachments, limits: result.limits };
+    }
+    for (const [index, file] of files.entries()) {
+      signal?.throwIfAborted();
+      const progress = (loaded: number, phase: AttachmentUploadProgress['phase']) =>
+        options.onProgress?.({ name: file.name, index: index + 1, count: files.length, loaded, total: file.size, phase });
+      const cached = options.completed?.get(file);
+      if (cached) {
+        attachments.push(cached);
+        progress(file.size, 'ready');
+        continue;
+      }
+      let fileUploads = pendingUploads.get(file);
+      if (!fileUploads) { fileUploads = new Map(); pendingUploads.set(file, fileUploads); }
+      let id = fileUploads.get(sid);
+      let path = id ? P(sid, `/attachments/uploads/${encodeURIComponent(id)}`) : '';
+      try {
+        let state = id
+          ? await uploadRequest<AttachmentUploadState>('GET', path, undefined, signal)
+          : await uploadRequest<AttachmentUploadState>('POST', P(sid, '/attachments/uploads'),
+            { name: file.name, mime: attachmentMime(file), size_bytes: file.size }, signal);
+        id = state.attachment_id;
+        fileUploads.set(sid, id);
+        path = P(sid, `/attachments/uploads/${encodeURIComponent(id)}`);
+        let failures = 0;
+        while (!state.complete) {
+          signal?.throwIfAborted();
+          if (!Number.isSafeInteger(state.offset) || state.offset < 0 || state.offset > file.size || state.size_bytes !== file.size) {
+            throw new Error('Invalid upload offset or file identity returned by server');
+          }
+          const completing = state.offset === file.size;
+          progress(state.offset, completing ? 'validating' : 'uploading');
+          try {
+            state = completing
+              ? await uploadRequest<AttachmentUploadState>('POST', `${path}/complete`, {}, signal)
+              : await uploadRequest<AttachmentUploadState>('PUT', `${path}?offset=${state.offset}`,
+                file.slice(state.offset, Math.min(file.size, state.offset + limits.chunk_bytes)), signal);
+            failures = 0;
+          } catch (error) {
+            if (signal?.aborted || (error instanceof ApiError && ![409, 429, 500, 502, 503, 504].includes(error.status)) || ++failures > 2) throw error;
+            progress(state.offset, 'retrying');
+            await new Promise<void>((resolve, reject) => {
+              const abort = () => { clearTimeout(timer); reject(signal?.reason ?? new DOMException('Aborted', 'AbortError')); };
+              const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(); }, 500 * failures);
+              signal?.addEventListener('abort', abort, { once: true });
+              if (signal?.aborted) abort();
+            });
+            // A lost acknowledgement may already have committed the bytes.
+            // Always ask the server before writing again; never replay a task.
+            state = await uploadRequest<AttachmentUploadState>('GET', path, undefined, signal);
+          }
+        }
+        if (!state.attachment || state.attachment.attachment_id !== id || state.attachment.size_bytes !== file.size) {
+          throw new Error('Server did not return a completed attachment');
+        }
+        attachments.push(state.attachment);
+        options.onUploaded?.(file, state.attachment);
+        fileUploads.delete(sid);
+        progress(file.size, 'ready');
+      } catch (error) {
+        if (id && (signal?.aborted || (error instanceof ApiError && [400, 413, 415, 422].includes(error.status)))) {
+          try {
+            await uploadRequest('DELETE', path);
+            fileUploads.delete(sid);
+          } catch (cleanupError) {
+            options.onCleanupError?.(cleanupError);
+            if (!options.onCleanupError) throw new Error(`Upload failed; temporary cleanup also failed: ${String(cleanupError)}`, { cause: error });
+          } finally {
+            if (signal?.aborted) fileUploads.delete(sid);
+          }
+        }
+        if (error instanceof ApiError && error.status === 404) fileUploads.delete(sid);
+        throw error;
+      }
+    }
+    return { attachments, limits };
   },
-  answerDomain: (sid: string, id: string, optionId: string, note: string) =>
-    postJson<{ kind: string; reply?: string; resolved?: boolean; daemon?: { rc?: number; error?: string } }>(
-      P(sid, '/message'), { text: note || optionId, domain_answer: { id, option_id: optionId, note } },
-    ),
-  /** The Manager front-door: NL message → chat reply or an enqueued mission. */
-  message: (
-    sid: string,
-    text: string,
-    signalOrOptions?: AbortSignal | {
-      signal?: AbortSignal;
-      attachments?: MessageAttachmentRef[];
-      routeOverride?: MessageRouteOverride;
-      requestId?: string;
-    },
-  ) => {
-    const signal = isAbortSignal(signalOrOptions) ? signalOrOptions : signalOrOptions?.signal;
-    const attachments = isAbortSignal(signalOrOptions) ? undefined : signalOrOptions?.attachments;
-    const routeOverride = isAbortSignal(signalOrOptions) ? undefined : signalOrOptions?.routeOverride;
-    const requestId = isAbortSignal(signalOrOptions) ? undefined : signalOrOptions?.requestId;
-    return postJson<{ kind: 'chat' | 'task' | 'pending_question' | 'pending_question_choice' | 'error' | 'cancelled'; reply: string | null; resolved?: boolean; item?: BacklogItem | null; daemon_alive?: boolean }>(
-      P(sid, '/message'),
-      messageBody(text, attachments, routeOverride, requestId),
-      signal,
-    );
-  },
-  cancelMessage: (sid: string, requestId: string) =>
-    requestWithTimeout(P(sid, '/message/cancel'), {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ request_id: requestId }),
-    }, 5000, async (response) => {
-      await ensureResponseOk(response, 'POST', P(sid, '/message/cancel'));
-      return await response.json() as { requested: boolean; status: string };
-    }),
+  /** Delete a file the operator removed from the draft before sending it. */
+  discardAttachment: (sid: string, attachmentId: string) =>
+    uploadRequest<{ discarded: boolean; attachment_id: string }>('DELETE', P(sid, `/attachments/${encodeURIComponent(attachmentId)}`)),
   /**
-   * Streaming Manager front-door (SSE): ``onPhase`` per real step, ``onDelta``
-   * per reply block as it's produced, ``onDone`` with the final classification,
-   * ``onError`` on failure. Un-freezes the UI — Argus visibly thinks and the
-   * answer types in. Callers must not automatically replay a failed POST.
+   * Streaming Manager front-door (SSE): ``onAccepted`` when the request starts, ``onDelta``
+   * with the reply's row in the record, ``onDone`` with the final classification,
+   * ``onError`` on failure. Callers must not automatically replay a failed POST.
    */
   messageStream: async (
     sid: string,
     text: string,
     handlers: {
-      onPhase?: (
-        label: string,
-        role: string,
-        meta: {
-          heartbeat: boolean;
-          quietS: number;
-          kind: string;
-          detail: string;
-          /** Plain title of the tool call, its runner-side id and how it ended. */
-          tool: string;
-          toolKind: string;
-          callId: string;
-          status: string;
-          output: string;
-        },
-      ) => void;
-      onDelta?: (block: string, messageId: string, fragmentMode: string) => void;
+      onAccepted?: () => void;
+      /** The reply, as the conversation has it once the record is read. */
+      onDelta?: (reply: EventMsg) => void;
       onDone?: (result: StreamDone) => void;
       onError?: (err: Error) => void;
     },
@@ -1254,31 +982,8 @@ export const api = {
     const res = await postResponse(P(sid, '/message/stream'), messageBody(text, attachments, routeOverride, requestId), signal);
     const dispatch = (f: SSEFrame) => {
       if (signal?.aborted) return;
-      if (f.type === 'phase') {
-        const quietS = Number(f.quiet_s ?? 0);
-        handlers.onPhase?.(
-          String(f.label ?? ''),
-          String(f.role ?? 'manager'),
-          {
-            heartbeat: f.heartbeat === true,
-            quietS: Number.isFinite(quietS) ? quietS : 0,
-            kind: String(f.kind ?? ''),
-            detail: String(f.detail ?? ''),
-            tool: String(f.tool ?? ''),
-            toolKind: String(f.tool_kind ?? ''),
-            callId: String(f.call_id ?? ''),
-            status: String(f.status ?? ''),
-            output: String(f.output ?? ''),
-          },
-        );
-      }
-      else if (f.type === 'delta') {
-        handlers.onDelta?.(
-          String(f.text ?? ''),
-          String(f.message_id ?? ''),
-          String(f.fragment_mode ?? 'auto'),
-        );
-      }
+      if (f.type === 'phase') handlers.onAccepted?.();
+      else if (f.type === 'delta') handlers.onDelta?.(f.event as EventMsg);
       else if (f.type === 'done') {
         handlers.onDone?.((f.result ?? {}) as StreamDone);
       }
@@ -1288,142 +993,122 @@ export const api = {
     };
     await readSSE(res, 'Manager stream', dispatch, signal);
   },
-  nudge: (sid: string, text: string) => postJson(P(sid, '/nudge'), { text }),
-  note: (sid: string, text: string) => postJson(P(sid, '/note'), { text }),
-  previewPlan: (sid: string, text: string) =>
-    postJson<PlanPreview>(P(sid, '/plan'), { text }),
+  /** A message typed while a Manager reply runs: shown now, answered as the next turn. */
+  queueFollowup: (sid: string, text: string, routeOverride: MessageRouteOverride = 'auto', requestId?: string) =>
+    postJson<{ ok: boolean; queued: boolean; message_id: string }>(P(sid, '/message/followup'), { text, route_override: routeOverride, ...(requestId ? { request_id: requestId } : {}) }),
   /**
    * Ask the Manager to restate a short draft as an executable brief. Preview
    * only — nothing is queued; the operator edits/sends the result themselves.
    */
   rewritePrompt: (sid: string, text: string) =>
     postJson<PromptRewrite>(P(sid, '/prompt/rewrite'), { text }),
-  setConfig: (sid: string, name: string, value: string, applyToRoles = false) =>
-    postJson<Record<string, unknown>>(P(sid, '/config/set'), applyToRoles ? { name, value, apply_to_roles: true } : { name, value }),
-  setBudgets: (sid: string, values: Record<string, string>) =>
-    postJson<{ values: Record<string, string>; restart_required: boolean }>(
-      P(sid, '/config/budget'),
-      { values },
-    ),
-  setIdentity: (sid: string, text: string) =>
-    postJson<{ ok: boolean }>(P(sid, '/identity'), { text }),
+  setConfig: (sid: string, name: string, value: string) =>
+    postJson<Record<string, unknown>>(P(sid, '/config/set'), { name, value }),
   resetManager: (sid: string) =>
     postJson<{ ok: boolean }>(P(sid, '/reset')),
-  skills: (sid: string, args = 'ls') =>
-    postJson<{ text: string }>(P(sid, '/skills'), { args }).then((result) => result.text),
   skillLibrary: (sid: string | null, signal?: AbortSignal) =>
     getJson<SkillCatalog>(`/api/skill-library${sid ? `?sid=${encodeURIComponent(sid)}` : ''}`, signal),
+  skillPacks: () => getJson<{ packs: StorePack[] }>('/api/skill-packs'),
+  addSkillPack: (name: string) => postJson('/api/skill-packs/add', { name }),
+  removeSkillPack: (name: string) => postJson('/api/skill-packs/remove', { name }),
+  contributeSkill: (name: string) => postJson('/api/skill-library/contribute', { name }),
   skillDocument: (sid: string | null, library: string, path: string, signal?: AbortSignal) =>
     getJson<SkillDocument>(`/api/skill-library/document?${new URLSearchParams({ library, path, ...(sid ? { sid } : {}) })}`, signal),
-  researchMethod: (sid: string, signal?: AbortSignal) => getJson<ResearchMethod>(P(sid, '/research/method'), signal),
-  wiki: (sid: string, signal?: AbortSignal) => getJson<WikiOverview>(P(sid, '/wiki'), signal),
-  wikiPage: (sid: string, path: string, signal?: AbortSignal) =>
-    getJson<WikiPageDocument>(P(sid, `/wiki/page?${new URLSearchParams({ path })}`), signal),
-  wikiLibrary: (sid: string | null, signal?: AbortSignal) =>
-    getJson<WikiCatalog>(`/api/wiki${sid ? `?sid=${encodeURIComponent(sid)}` : ''}`, signal),
-  wikiDocument: (sid: string | null, scope: WikiScope, vertical: string, path: string, signal?: AbortSignal) =>
-    getJson<WikiDocument>(`/api/wiki/page?${new URLSearchParams({ scope, vertical, path, ...(sid ? { sid } : {}) })}`, signal),
   knowledgeFeed: (limit = 50, signal?: AbortSignal) =>
     getJson<KnowledgeFeed>(`/api/knowledge/feed?${new URLSearchParams({ limit: String(limit) })}`, signal),
-  learningStatus: (sid: string, signal?: AbortSignal) => getJson<LearningState>(P(sid, '/learning'), signal),
-  retryLearning: (sid: string, jobId: string) => postJson<LearningState>(P(sid, `/learning/${encodeURIComponent(jobId)}/retry`), {}),
-  setLaunchCwd: (sid: string, launchCwd: string) =>
-    postJson<{ ok: boolean }>(P(sid, '/launch-cwd'), { launch_cwd: launchCwd }),
   setWorkdir: (sid: string, workdir: string) =>
     postJson<{ ok: boolean; workdir: string; unchanged?: boolean }>(
       P(sid, '/workdir'),
       { workdir },
     ),
-  disposeBacklog: (sid: string, id: string, op: 'done' | 'skip' | 'rm') =>
-    postJson(P(sid, `/backlog/${encodeURIComponent(id)}/dispose`), { op }),
-  stopBacklog: (sid: string, id: string) => postJson(P(sid, `/backlog/${encodeURIComponent(id)}/stop`)),
-  setContinuous: (sid: string, enabled: boolean, objective = '') =>
-    postJson<ContinuousUpdateResult>(P(sid, '/continuous'), { enabled, objective }).then((result) => {
-      if (!enabled) return result;
-      if (!result.daemon) throw new Error('daemon start returned no result');
-      requireDaemonCommand(result.daemon);
-      return result;
-    }),
   startDaemon: (sid: string, expectedRevision?: number) => postJson(P(sid, '/daemon/start'), {
     command_id: commandId(),
     expected_revision: expectedRevision,
   }).then(requireDaemonCommand),
-  stopDaemon: (
-    sid: string,
-    drain = false,
-    expectedRevision?: number,
-    force = false,
-  ) => postJson(P(sid, '/daemon/stop'), {
-    drain,
-    force,
+  /** Stop the work at once: the calls under way are interrupted. */
+  stopDaemon: (sid: string, expectedRevision?: number) => postJson(P(sid, '/daemon/stop'), {
     command_id: commandId(),
     expected_revision: expectedRevision,
   }).then(requireDaemonCommand),
-  replaceDaemon: (sid: string, victimSid: string, resumeContinuous = false, expectedRevision?: number) =>
-    postJson(P(sid, '/daemon/replace'), {
-      victim_sid: victimSid,
-      resume_continuous: resumeContinuous,
-      command_id: commandId(),
-      expected_revision: expectedRevision,
-    }).then(requireDaemonCommand),
-  upgradeDaemon: (sid: string, expectedRevision?: number) =>
-    postJson(P(sid, '/daemon/upgrade'), {
-      command_id: commandId(),
-      expected_revision: expectedRevision,
-    }).then(requireDaemonCommand),
 };
 
-/** Open the live event stream for a project. Returns a close() fn. */
+/** How the live event stream closed: `code` is the HTTP status that refused it, 0 for a lost
+ * connection. An unknown project or a refused token does not reconnect. */
 export type StreamCloseInfo = {
   code: number;
   reason: string;
   retryable: boolean;
 };
 
-const NON_RETRYABLE_STREAM_CLOSE_CODES = new Set([4401, 4404]);
+const NON_RETRYABLE_STREAM_STATUSES = new Set([401, 404]);
 
-export function openStream(
-  sid: string,
-  onEvent: (ev: EventMsg) => void,
-  opts: {
-    replay?: number;
-    onOpen?: () => void;
-    onClose?: (info: StreamCloseInfo) => void;
-  } = {},
-): () => void {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const q = new URLSearchParams();
-  if (opts.replay != null) q.set('replay', String(opts.replay));
-  q.set('view', 'ui');
-  const t = token();
-  if (t) q.set('token', t);
-  const url = `${proto}//${window.location.host}${P(sid, '/stream')}?${q}`;
-  let ws: WebSocket | null = null;
-  let closed = false;
+type StreamOptions = { onOpen?: () => void; onClose?: (info: StreamCloseInfo) => void; onState?: (state: ProjectState) => void };
+
+let streamEntry: string | undefined;
+/** The entry's own import.meta.url, supplied by main before any stream opens. */
+export function setStreamEntry(url: string): void { streamEntry = url; }
+
+/** One selected project's rows and snapshot, together with changes to the project list. */
+export const openConversation = (
+  sid: string, after: number, onFrame: (frame: EventMsg) => void, opts: StreamOptions = {},
+): (() => void) => follow(P(sid, `/stream?view=rows&after=${after}`), 'Conversation stream', onFrame, opts);
+
+/** The project list, then each project's state as it changes, from a server without POLL_CAPABILITY. Returns a close() fn. */
+export const openProjectStates = (onState: (state: ProjectState) => void, opts: StreamOptions = {}): (() => void) =>
+  follow('/api/projects/stream', 'Project stream', (frame) => onState(frame as ProjectState), opts);
+
+/** Follow server-sent events with exponential reconnect delays up to 30 seconds; a record's
+ * stream is told the last event the page has (Last-Event-ID) and goes on after it. */
+function follow(path: string, label: string, onFrame: (frame: EventMsg) => void, opts: StreamOptions): () => void {
+  const controller = new AbortController();
   let retry: ReturnType<typeof setTimeout> | undefined;
-  const connect = () => {
-    if (closed) return;
-    ws = new WebSocket(url);
-    ws.onopen = () => opts.onOpen?.();
-    ws.onmessage = (e) => {
-      try {
-        const ev = JSON.parse(e.data as string) as EventMsg;
-        if (ev && typeof ev === 'object') onEvent(ev);
-      } catch {
-        /* ignore malformed frame */
+  let last: unknown;
+  let delay = 1000;
+  const connect = async () => {
+    let info: StreamCloseInfo;
+    try {
+      const headers = last === undefined ? authHeaders() : { ...authHeaders(), 'Last-Event-ID': String(last) };
+      const response = await fetch(path, { headers, signal: controller.signal });
+      if (!response.ok) {
+        info = { code: response.status, reason: response.statusText, retryable: !NON_RETRYABLE_STREAM_STATUSES.has(response.status) };
+      } else {
+        delay = 1000;
+        opts.onOpen?.();
+        await readSSE(response, label, (frame) => {
+          if (frame.type === 'connected') {
+            if (streamEntry && typeof frame.entry === 'string'
+              && new URL(frame.entry, window.location.href).pathname !== new URL(streamEntry).pathname) {
+              window.location.reload();
+              controller.abort();
+              return;
+            }
+            requireCompatibleApiMeta(frame.meta);
+            return;
+          }
+          if (frame.type === 'projects' || frame.type === 'project' || frame.type === 'snapshot') {
+            if (opts.onState) opts.onState(frame as ProjectState);
+            else onFrame(frame as EventMsg);
+            return;
+          }
+          if (frame.event_id !== undefined) last = frame.event_id;
+          onFrame(frame as EventMsg);
+        }, controller.signal);
+        info = { code: 0, reason: '', retryable: true };
       }
-    };
-    ws.onclose = (event) => {
-      const retryable = !NON_RETRYABLE_STREAM_CLOSE_CODES.has(event.code);
-      opts.onClose?.({ code: event.code, reason: event.reason, retryable });
-      if (!closed && retryable) retry = setTimeout(connect, 1000); // reconnect with backoff
-    };
-    ws.onerror = () => ws?.close();
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      info = { code: 0, reason: error instanceof Error ? error.message : String(error), retryable: true };
+    }
+    if (controller.signal.aborted) return;
+    opts.onClose?.(info);
+    if (info.retryable) {
+      retry = setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 30_000);
+    }
   };
-  connect();
+  void connect();
   return () => {
-    closed = true;
+    controller.abort();
     if (retry) clearTimeout(retry);
-    ws?.close();
   };
 }

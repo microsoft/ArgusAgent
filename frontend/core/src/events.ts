@@ -1,5 +1,5 @@
 import type { EventMsg } from './types.js';
-import { canonicalEventType, EVENT_TYPES } from './eventCatalog.js';
+import { EVENT_TYPES } from './eventCatalog.js';
 
 function stableJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -54,17 +54,40 @@ export function isStructuredAgentPayload(event: EventMsg): boolean {
   return role === 'reviewer' || role === 'planner';
 }
 
-const AGENT_HANDOFF_LINE = /^(?:[-*+]\s*)?[`*_]*(?:ARGUS_)?(?:MILESTONE_STATUS|NEXT_OWNER|OPERATOR_QUESTION|OPERATOR_OPTIONS|ROLE_DECISION)[`*_]*\s*[:=]|^(?:final\s+)?decision\s*:\s*$/i;
+// A one-line Decision: marker is control text (argus/core/role_reply.py).
+const DECISION_LINE = /^(?:final\s+)?decision\s*:/i;
+// Under the last Decision: marker the host reads its actions (ACTION=hold, …);
+// only a RESULT= sentence there was written for a person.
+const DECISION_MARKER = /^\s*(?:final\s+)?decision\s*:\s*$/i;
+const RESULT_LINE = /^[ \t]*(?:[-*+][ \t]*)?[`*_]*(?:ARGUS_)?RESULT[`*_]*[ \t]*[:=]/i;
 
 export function visibleAgentText(value: unknown): string {
-  return String(value ?? '')
-    .split(/\r?\n/)
-    .filter((line) => !AGENT_HANDOFF_LINE.test(line.trim()))
+  const lines = String(value ?? '').split(/\r?\n/);
+  const footer = lines.map((line) => DECISION_MARKER.test(line)).lastIndexOf(true);
+  return lines
+    .filter((line, index) => (footer < 0 || index < footer || RESULT_LINE.test(line))
+      && !DECISION_LINE.test(line.trim()))
     .join('\n')
     .trim();
 }
 
 export type FragmentMode = 'append' | 'snapshot' | 'auto';
+
+/**
+ * A Manager reply in progress: the turn's first words, shown at once (ux rule
+ * 3) until the final reply with the same message id replaces them.
+ */
+export function isDraftReply(event: EventMsg): boolean {
+  return event.type === 'ui.argus' && event.in_progress === true && event.draft_closed !== true;
+}
+
+/**
+ * A turn that ended without a reply (cancelled or crashed) closes its first
+ * words with an empty row of the same message id; nothing shows in its place.
+ */
+export function isDraftCloser(event: EventMsg): boolean {
+  return event.type === 'ui.argus' && event.draft_closed === true;
+}
 
 export function fragmentMode(event: EventMsg): FragmentMode {
   const explicit = String(event.fragment_mode ?? '');
@@ -111,23 +134,18 @@ export interface EventPresentation {
 }
 
 const MILESTONE_TYPES = new Set<string>([
-  EVENT_TYPES.LIFE_MISSION_STARTED,
   EVENT_TYPES.LIFE_MISSION_COMPLETED,
-  EVENT_TYPES.LIFE_MISSION_FAILED,
-  EVENT_TYPES.LOOP_START, EVENT_TYPES.LOOP_DONE,
   EVENT_TYPES.LIFE_PLANNER_VERDICT,
-  EVENT_TYPES.LIFE_BUDGET_PAUSE,
-  EVENT_TYPES.LIFE_LIFECYCLE_BLOCK,
 ]);
 
-/** Shared filter/search semantics so Web and Ink surface the same event subset. */
+/** Shared filter/search semantics for the web event feed. */
 export function eventMatchesView(
   event: EventMsg,
   presentation: EventPresentation,
   filter: EventViewFilter = 'all',
   query = '',
 ): boolean {
-  const type = canonicalEventType(event.canonical_type ?? event.type);
+  const type = String(event.type ?? '');
   const kind = String(event.kind ?? '');
   if (
     filter === 'attention' &&

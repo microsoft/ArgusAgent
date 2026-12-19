@@ -14,21 +14,20 @@ export function deferred() {
 }
 
 /** Deterministic HTTP replacement, NOT an Argus/provider process. Even a GET
- * snapshot?prewarm=true only reads these synthetic objects. No CLI discovery,
+ * snapshot only reads these synthetic objects. No CLI discovery,
  * real settings, outbound calls, source updates, daemon or task starts exist. */
 export async function startSessionFixture(options = {}) {
   const checkout = resolve(import.meta.dirname, '../..');
   const parent = options.dataRoot || process.env.ARGUS_SKILL_HOME || tmpdir();
   await mkdir(parent, { recursive: true });
   const root = await mkdtemp(resolve(parent, 'session-context-'));
-  const dist = options.dist || process.env.ARGUS_SESSION_WEB_DIST || resolve(checkout, 'frontend/web/dist');
-  const manifestPath = process.env.ARGUS_SESSION_WEB_DIST
-    ? resolve(dist, 'fixture-release.json') : resolve(checkout, 'argus/release_manifest.json');
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-  // Use the same contract source as the frontend generator, independent of
-  // TypeScript re-exports, formatting and build outputs.
-  const protocol = JSON.parse(await readFile(resolve(checkout, 'packages/contracts/schemas/api_protocol.json'), 'utf8'));
-  const { API_CAPABILITIES: capabilities, SNAPSHOT_SCHEMA_VERSION: schema, API_PROTOCOL_MINOR: minor } = protocol;
+  const dist = options.dist || process.env.ARGUS_SESSION_WEB_DIST || resolve(checkout, 'packages/core/web');
+  const { version } = JSON.parse(await readFile(resolve(checkout, 'packages/core/package.json'), 'utf8'));
+  const protocol = await readFile(resolve(checkout, 'packages/contracts/src/apiProtocol.generated.ts'), 'utf8');
+  const service = JSON.parse(protocol.match(/API_SERVICE = ("[^"]+");/)[1]);
+  const capabilities = [...protocol.split('REQUIRED_API_CAPABILITIES = [')[1].split('] as const')[0].matchAll(/"([^"]+)"/g)].map(match => match[1]);
+  const schema = Number(protocol.match(/SNAPSHOT_SCHEMA_VERSION = (\d+)/)[1]);
+  const minor = Number(protocol.match(/minServerMinor: (\d+)/)[1]);
   const rows = [];
   const snapshots = new Map();
   const files = new Map();
@@ -42,11 +41,9 @@ export async function startSessionFixture(options = {}) {
     await writeFile(resolve(root, 'data/projects', sid, 'session.json'), JSON.stringify(session), { flag: 'wx' });
     rows.push({ ...session, label: session.display_name, daemon_alive: false, daemon_pid: null, uptime_seconds: null });
     snapshots.set(sid, { schema_version: schema, session,
-      daemon: { alive: false, pid: null, uptime_seconds: null, backend: 'memory', global_daily_cap_usd: null,
-        read_status: 'ok', read_error: null, protocol_compatible: true, protocol_error: null },
-      roles: [], backlog: [], recent_events: [], pending_questions: [], manager_requests: [],
-      spend_usd: 0, spend_status: 'empty', usage_summary: {}, request_usage: null, cost_control: null, daemon_commands: null,
-      observability: null, mission_view: null, partial: false, diagnostics: [], continuous: { enabled: false, objective: '' },
+      daemon: { alive: false, pid: null, uptime_seconds: null, backend: 'memory' },
+      roles: [], backlog: [], pending_questions: [], manager_requests: [],
+      spend_usd: 0, spend_status: 'empty', usage_summary: {},
     });
     files.set(sid, { path: REPORT_PATH, storage_path: path, name: 'report.md', why: 'Synthetic fixture, not review evidence', exists: true, kind: 'markdown', mime: 'text/markdown', size: Buffer.byteLength(content), mtime: 1, source: 'delivery' });
   }
@@ -81,6 +78,9 @@ export async function startSessionFixture(options = {}) {
       }
       const trace = { method, path: url.pathname + url.search, sid, endpoint };
       state.trace.push(trace);
+      if (method === 'GET' && url.pathname === '/api/application-brand') return json(response, {
+        schema: 1, id: 'argus', name: 'Argus', tagline: 'Synthetic fixture', terminal_wordmark: 'argus', assets: {},
+      });
       if (request.headers.authorization !== `Bearer ${FIXTURE_AUTH}`) return json(response, { error: 'Synthetic pairing required' }, 401);
       if (method !== 'GET' && (method !== 'POST' || !state.allowWrites.has(`${sid}:${endpoint}`))) {
         state.unexpected.push(trace);
@@ -89,17 +89,17 @@ export async function startSessionFixture(options = {}) {
       if (state.delays.has(`${sid}:${endpoint}`)) await state.delays.get(`${sid}:${endpoint}`);
       if (response.destroyed) return;
       if (url.pathname === '/api/meta') return json(response, {
-        service: 'argus-skill-webapi', protocol: { name: 'argus.webapi', major: 1, minor }, snapshot_schema_version: schema, capabilities,
+        service, protocol: { name: 'argus.webapi', major: 1, minor }, snapshot_schema_version: schema, capabilities,
         authentication: { required: true, authenticated: true },
-        runtime: { package_version: manifest.package_version, source_root: checkout, configured_source_root: checkout, source_root_matches_config: true,
-          revision: 'synthetic-fixture', pid: process.pid, python_version: 'not-used', executable: 'deterministic-node-fixture', started_at: '2026-09-17T00:00:00Z',
-          release_id: manifest.release_id, manifest_source_digest: manifest.source_digest, runtime_source_digest: null, release_matches_source: null },
+        runtime: { package_version: version, source_root: checkout,
+          pid: process.pid, executable: 'deterministic-node-fixture', started_at: '2026-09-17T00:00:00Z' },
       });
       if (method === 'GET' && options.read) {
         const extra = await options.read({ url, state, root });
         if (extra) return json(response, extra.body, extra.status ?? 200);
       }
       if (method === 'GET' && url.pathname === '/api/projects') return json(response, { projects: rows.filter(row => !state.deleted.has(row.id)), local_cwd: root });
+      if (method === 'GET' && url.pathname === '/api/browser-state/organization') return json(response, { value: {}, revision: 0 });
       if (method === 'GET' && url.pathname === '/api/projects/costs') return json(response, { projects: [], generated_at: 1 });
       if (method === 'GET' && url.pathname === '/api/system/resources') return json(response, { schema_version: 1, state: 'ready', cpu: {}, memory: {}, disk: {} });
       if (method === 'GET' && url.pathname === '/api/map-datasets') return json(response, { datasets: [] });
@@ -117,8 +117,12 @@ export async function startSessionFixture(options = {}) {
       if (!snapshots.has(sid) || state.deleted.has(sid)) return json(response, { error: 'Synthetic session deleted' }, 404);
       if (state.forbidden.has(sid)) return json(response, { error: 'Synthetic session permission denied' }, 403);
       if (method === 'GET') {
+        if (endpoint === '/stream') {
+          response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+          response.write(': synthetic stream\n\n');
+          return;
+        }
         if (endpoint === '/snapshot') return json(response, snapshots.get(sid));
-        if (endpoint === '/learning') return json(response, { jobs: [], pending: 0, revision: 0 });
         if (endpoint === '/artifacts') return json(response, { artifacts: state.missing.has(sid) || state.unlisted.has(sid) ? [] : [files.get(sid)] });
         if (endpoint === '/artifact') {
           if (url.searchParams.get('path') !== REPORT_PATH || state.missing.has(sid)) return json(response, { error: 'Synthetic artifact unavailable' }, 404);
@@ -126,7 +130,6 @@ export async function startSessionFixture(options = {}) {
           return json(response, { ...files.get(sid), preview: await readFile(files.get(sid).storage_path, 'utf8') });
         }
         if (endpoint === '/transcript') return json(response, { turns: [] });
-        if (endpoint === '/events') return json(response, { events: [] });
         if (endpoint === '/config') return json(response, { schema_version: 1, trial_mode: false, generated_at_utc: '2026-09-17T00:00:00Z', roles: [], operator_knobs: [], how_to_change: [] });
         if (endpoint === '/wiki') return json(response, { exists: false });
         if (endpoint === '/map-notes') return json(response, { notes: [] });
@@ -150,10 +153,6 @@ export async function startSessionFixture(options = {}) {
         }
         trace.body = JSON.parse(body.toString() || '{}');
         if (endpoint === '/prompt/rewrite') return json(response, state.rewriteResults.get(sid) || { original: trace.body.text, rewritten: `${sid} synthetic rewrite`, changes: [], questions: [], error: '' });
-        if (endpoint === '/message/cancel') {
-          snapshots.get(sid).manager_requests = [];
-          return json(response, { requested: true, status: 'cancelled' });
-        }
         if (endpoint === '/message/stream') {
           response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
           if (state.streamMode === 'error') return response.end('data: {"type":"error","error":"Synthetic disconnect after acceptance"}\n\n');

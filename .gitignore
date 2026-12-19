@@ -8,9 +8,8 @@ build/
 dist-binary/
 .pyinstaller/
 node_modules/
-# The production Web bundle is intentionally checked in and release-verified.
-!/frontend/web/dist/
-!/frontend/web/dist/**
+# The web cockpit the npm package carries, built from frontend/web (packages/core/scripts/web.ts).
+/packages/core/web/
 .venv/
 venv/
 env/
@@ -142,3 +141,6 @@ docs/Argus_BP*
 /HANDOFF-*.md
 # First-party adapters are rebuilt from desktop-tauri/scripts/*.rs.
 /argus/_native/
+
+# Dependencies resolve from pyproject.toml; no lock file is kept.
+uv.lock

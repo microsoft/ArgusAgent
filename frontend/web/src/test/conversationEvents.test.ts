@@ -1,215 +1,66 @@
+import replay from '../../../../packages/core/test/fixtures/conversation-fixes/after.json';
+import { webEvents, type Recorded } from '../../../../packages/core/src/serve/views';
 import { describe, expect, it } from 'vitest';
+import type { EventMsg } from '../api';
+import { conversationEventKey, mergeConversationEvents, mergeManagerReply, optimisticOperatorEvent } from '../lib/conversationEvents';
 
-import {
-  mergeConversationEvents,
-  mergeOptimisticManagerDelta,
-  optimisticOperatorEvent,
-} from '../lib/conversationEvents';
+const asked: EventMsg = { type: 'ui.operator', agent_layer: 'operator', text: '分三个任务做', ts: 10, event_id: 4, message_id: 'm4-operator', request_id: 'r1' };
+const brief: EventMsg = { type: 'ui.argus', agent_layer: 'manager', to: 'planner', text: '# 三个任务\n请规划。', ts: 20, event_id: 7, message_id: 'm4-argus', request_id: 'r1' };
 
-describe('optimistic Manager conversation', () => {
-  it('creates the operator row synchronously before any network result exists', () => {
-    const row = optimisticOperatorEvent('s-fast', 1, '你好', 1_000);
-
-    expect(row).toMatchObject({
-      type: 'ui.operator',
-      text: '你好',
-      ts: 1,
-      event_id: 'local-s-fast-1-operator',
-    });
+describe('recorded requests replace optimistic conversation rows', () => {
+  it('creates only the operator placeholder while its recorded row is on its way', () => {
+    expect(optimisticOperatorEvent('s', 'r1', '你好', 1000)).toMatchObject({ type: 'ui.operator', text: '你好', request_id: 'r1' });
   });
-
-  it('renders and grows Manager SSE blocks without waiting for done', () => {
-    const operator = optimisticOperatorEvent('s-fast', 1, '你好', 1_000);
-    const first = mergeOptimisticManagerDelta(
-      [operator], 's-fast', 1, '你好！', 'web-1-argus', 1_010,
-    );
-    const second = mergeOptimisticManagerDelta(
-      first, 's-fast', 1, '你好！有什么可以帮你？', 'web-1-argus', 1_020,
-    );
-
-    expect(first[1].text).toBe('你好！');
-    expect(first[0].message_id).toBe('web-1-operator');
-    expect(first[1].response_latency_ms).toBe(10);
-    expect(second).toHaveLength(2);
-    expect(second[1].text).toBe('你好！有什么可以帮你？');
+  it('uses the transcript id for revisions once the answer arrives', () => {
+    const operator = optimisticOperatorEvent('s', 'r1', '分三个任务做');
+    expect(operator.message_id).toBe('local-r1-operator');
+    expect(mergeManagerReply([operator], 'r1', brief)[0].message_id).toBe('m4-operator');
   });
-
-  it('replaces a stale optimistic draft with an authoritative snapshot', () => {
-    const operator = optimisticOperatorEvent('s-fast', 1, '你好', 1_000);
-    const draft = mergeOptimisticManagerDelta(
-      [operator],
-      's-fast',
-      1,
-      'final answer with stale repeated tail',
-      'web-1-argus',
-      1_010,
-    );
-    const settled = mergeOptimisticManagerDelta(
-      draft,
-      's-fast',
-      1,
-      'final answer',
-      'web-1-argus',
-      1_020,
-      'snapshot',
-    );
-
-    expect(settled[1].text).toBe('final answer');
-    expect(settled[1].fragment_mode).toBe('snapshot');
+  it('keeps one identity from local send through server acceptance and final reply', () => {
+    const operator = optimisticOperatorEvent('s', 'r1', '分三个任务做');
+    expect(conversationEventKey(operator)).toBe(conversationEventKey(asked));
+    expect(conversationEventKey(asked)).not.toBe(conversationEventKey(brief));
+    expect(conversationEventKey({ ...brief, status: 'running' })).toBe(conversationEventKey(brief));
   });
-
-  it('drops optimistic rows when live/transcript confirmation arrives', () => {
-    let local = [optimisticOperatorEvent('s-fast', 1, '你好', 1_000)];
-    local = mergeOptimisticManagerDelta(
-      local, 's-fast', 1, '你好！', 'web-1-argus', 1_010,
-    );
-    const merged = mergeConversationEvents(
-      [{
-        type: 'ui.argus',
-        text: '你好！',
-        ts: 1.2,
-        message_id: 'web-1-argus',
-      }],
-      [{ role: 'operator', text: '你好', ts: 1.1 }],
-      local,
-    );
-
-    expect(merged.filter((event) => event.type === 'ui.operator')).toHaveLength(1);
-    expect(merged.filter((event) => event.type === 'ui.argus')).toHaveLength(1);
-    expect(merged.find((event) => event.type === 'ui.operator')?.ts).toBe(1);
-    expect(merged.find((event) => event.type === 'ui.argus')?.event_id).toBe(
-      'local-s-fast-1-argus',
-    );
+  it('keeps persistent identities for distinct tasks and questions on one request', () => {
+    const rows = [
+      { ...brief, type: 'ui.question', row_id: 'question:q1' },
+      { ...brief, type: 'ui.question', row_id: 'question:q2' },
+      { ...brief, type: 'ui.task', row_id: 'task:t1' },
+      { ...brief, type: 'ui.task', row_id: 'task:t2' },
+      { ...brief, request_id: undefined, row_id: 'message:old' },
+    ];
+    expect(rows.map(conversationEventKey)).toEqual(['question:q1', 'question:q2', 'task:t1', 'task:t2', 'message:old']);
   });
-
-  it('does not hide a repeated new greeting behind old transcript text', () => {
-    const local = [optimisticOperatorEvent('s-fast', 2, '你好', 20_000)];
-    const merged = mergeConversationEvents(
-      [],
-      [{ role: 'operator', text: '你好', ts: 1 }],
-      local,
-    );
-
-    expect(merged.filter((event) => event.type === 'ui.operator')).toHaveLength(2);
+  it('does not confuse repeated messages, even with equal text and timestamps', () => {
+    const repeated = optimisticOperatorEvent('s', 'r2', asked.text as string, 10000);
+    expect(mergeConversationEvents([asked], [repeated])).toEqual([asked, repeated]);
+    expect(mergeConversationEvents([asked], [optimisticOperatorEvent('s', 'r1', 'with attachments', 10000)])).toEqual([asked]);
+  });
+  it('preserves server row order', () => {
+    expect(mergeConversationEvents([brief, asked], [])).toEqual([brief, asked]);
   });
 });
-
-describe('tool steps behind a Manager reply', () => {
-  it('shows the work before any words arrive, then keeps it under the reply', async () => {
-    const { mergeOptimisticManagerSteps, settleOptimisticManagerTurn } = await import('../lib/conversationEvents');
-    const operator = optimisticOperatorEvent('s-fast', 1, '数一下行数', 1_000);
-    const step = { kind: 'command_execution', label: '$ wc -l', status: 'running', started_ts: 1, ended_ts: 0 };
-    const working = mergeOptimisticManagerSteps([operator], 's-fast', 1, [step], 1_500, true);
-
-    expect(working).toHaveLength(2);
-    expect(working[1]).toMatchObject({ type: 'ui.argus', text: '', live: true, steps: [step] });
-
-    const replied = mergeOptimisticManagerDelta(working, 's-fast', 1, '一行。', 'web-1-argus', 2_000, 'snapshot');
-    expect(replied).toHaveLength(2);
-    expect(replied[1]).toMatchObject({ text: '一行。', live: true, steps: [step] });
-
-    const settled = settleOptimisticManagerTurn(replied, 1, 3_000);
-    expect(settled[1]).toMatchObject({ live: false });
-    expect((settled[1].steps as Array<Record<string, unknown>>)[0]).toMatchObject({ status: 'stopped', ended_ts: 3 });
+// Captured at the real cockpit on port 18801, with the browser clock one hour ahead/behind.
+describe('browser record: request identity and clock skew', () => {
+  const events = webEvents(replay.events as Recorded[]).filter(row => row.type === 'ui.operator' || row.type === 'ui.argus');
+  const first = events[0];
+  const secondRequest = replay.requests[1];
+  it('claims the send with its request id even when the browser is an hour ahead', () => {
+    const local = optimisticOperatorEvent('browser', replay.requests[0].request_id, replay.requests[0].text, Number(first.ts) * 1000 + 3600000);
+    expect(mergeConversationEvents([first], [local])).toEqual([first]);
   });
-
-  it('prefers the journaled steps over the live trail once the transcript has them', async () => {
-    const { mergeOptimisticManagerSteps } = await import('../lib/conversationEvents');
-    const operator = optimisticOperatorEvent('s-fast', 1, '数一下行数', 1_000);
-    const live = mergeOptimisticManagerSteps([operator], 's-fast', 1, [{ kind: 'tool_use', label: 'x', status: 'running', started_ts: 1, ended_ts: 0 }], 1_500, true);
-    const replied = mergeOptimisticManagerDelta(live, 's-fast', 1, '一行。', 'web-1-argus', 2_000, 'snapshot');
-    const journaled = [{ kind: 'tool_use', label: 'x', status: 'completed', started_ts: 1, ended_ts: 2 }];
-
-    const merged = mergeConversationEvents(
-      [],
-      [
-        { ts: 1, role: 'operator', text: '数一下行数', message_id: 'web-1-operator' },
-        { ts: 2, role: 'argus', text: '一行。', message_id: 'web-1-argus', steps: journaled },
-      ],
-      replied,
-    );
-
-    const reply = merged.find((event) => event.type === 'ui.argus');
-    expect(reply).toMatchObject({ text: '一行。', live: false, steps: journaled });
+  it('appends a repeated send after recorded rows, even when the browser is an hour behind', () => {
+    const local = optimisticOperatorEvent('browser', secondRequest.request_id, secondRequest.text, Number(first.ts) * 1000 - 3600000);
+    const recorded = events.slice(0, 2);
+    expect(mergeConversationEvents(recorded, [local])).toEqual([...recorded, local]);
+    expect(mergeConversationEvents(events.slice(0, 3), [local])).toEqual(events.slice(0, 3));
   });
-
-  it('carries steps on transcript rows replayed after a reload', () => {
-    const steps = [{ kind: 'tool_use', label: 'x', status: 'completed', started_ts: 1, ended_ts: 2 }];
-    const merged = mergeConversationEvents([], [{ ts: 2, role: 'argus', text: 'done', steps }], []);
-    expect(merged[0]).toMatchObject({ type: 'ui.argus', steps });
-  });
-});
-
-describe('task receipt replay and live deduplication', () => {
-  it('retains missing task metadata when the same receipt is already in the live feed', () => {
-    const live = { type: 'ui.argus', text: 'External interrupt: daemon stop requested',
-      ts: 1789216024, message_id: 'mission-result-task-a-paused_daemon_shutdown' };
-    const merged = mergeConversationEvents([live], [{ role: 'argus', text: live.text,
-      ts: 1789216023, message_id: live.message_id, mission_result: true, item_id: 'task-a', success: false }], []);
-
-    expect(merged).toHaveLength(1);
-    expect(merged[0]).toEqual({ ...live, mission_result: true, item_id: 'task-a', success: false });
-    expect(live).not.toHaveProperty('mission_result');
-  });
-
-  it('does not overwrite existing live task metadata', () => {
-    const live = { type: 'ui.argus', text: 'A recorded result', ts: 20, message_id: 'receipt-a',
-      mission_result: false, item_id: 'task-a', success: true };
-    const merged = mergeConversationEvents([live], [{ role: 'argus', text: live.text, ts: 19,
-      message_id: live.message_id, mission_result: true, item_id: 'task-a', success: false }], []);
-    expect(merged).toEqual([live]);
-  });
-
-  it.each([
-    { message_id: 'receipt-b', item_id: 'task-b' },
-    { message_id: 'receipt-b', item_id: 'task-a' },
-    { message_id: 'receipt-a', item_id: 'task-b' },
-    { item_id: 'task-a' },
-  ])('keeps identical receipt text separate without compatible durable identity: %j', identity => {
-    const live = { type: 'ui.argus', text: 'External interrupt: daemon stop requested', ts: 20, ...identity };
-    const merged = mergeConversationEvents([live], [{ role: 'argus', text: live.text, ts: 19,
-      message_id: 'receipt-a', mission_result: true, item_id: 'task-a', success: false }], []);
-    expect(merged).toHaveLength(2);
-    expect(merged[0]).toMatchObject({ message_id: 'receipt-a', item_id: 'task-a', mission_result: true });
-    expect(merged[1]).toEqual(live);
-  });
-
-  it('matches receipt identity before another live copy with the same template text', () => {
-    const text = 'External interrupt: daemon stop requested';
-    const merged = mergeConversationEvents([
-      { type: 'ui.argus', text, ts: 20, message_id: 'receipt-a' },
-      { type: 'ui.argus', text, ts: 21, message_id: 'receipt-b' },
-    ], [{ role: 'argus', text, ts: 19, message_id: 'receipt-a', mission_result: true, item_id: 'task-a', success: false }], []);
-    expect(merged).toHaveLength(2);
-    expect(merged[0]).toMatchObject({ message_id: 'receipt-a', mission_result: true, item_id: 'task-a', success: false });
-    expect(merged[1]).not.toHaveProperty('mission_result');
-  });
-
-  it('keeps the existing content fallback for ordinary dispatch acknowledgements', () => {
-    const live = { type: 'ui.argus', text: 'Scheduled.', ts: 20, message_id: 'dispatch-a' };
-    expect(mergeConversationEvents([live], [{ role: 'argus', text: live.text, ts: 19, message_id: 'journal-a' }], [])).toEqual([live]);
-  });
-});
-
-it('does not duplicate a legacy delivery when transcript lacks its message id', () => {
-  const row = { text: 'Result ready', ts: 100, mission_result: true, delivery_id: 'delivery:one' };
-  const merged = mergeConversationEvents(
-    [{ ...row, type: 'ui.argus', message_id: 'web-one-argus', ts: 100.001 }],
-    [{ ...row, role: 'argus' }], [],
-  );
-  expect(merged).toHaveLength(1);
-  expect(merged[0].message_id).toBe('web-one-argus');
-});
-
-describe('persisted Manager turn steps', () => {
-  it('keeps them out of the conversation feed because the reply row lists them', () => {
-    const step = { type: 'engineer.progress', kind: 'command_execution', agent_layer: 'manager', item_id: 'turn:web-1', turn_step: true, text: '$ wc -l README.md', ts: 2 };
-    const engineerWork = { type: 'engineer.progress', kind: 'command_execution', agent_layer: 'engineer', item_id: 'task-a', text: '$ pytest', ts: 3 };
-    const reply = { type: 'ui.argus', message_id: 'web-1-argus', text: '一行。', steps: [{ kind: 'command_execution', label: '$ wc -l README.md' }], ts: 4 };
-
-    const merged = mergeConversationEvents([step, engineerWork, reply], [], []);
-
-    expect(merged.map((event) => event.type)).toEqual(['engineer.progress', 'ui.argus']);
-    expect(merged[0].agent_layer).toBe('engineer');
+  it('uses only request ids: equal text, timestamps and message ids do not claim a row', () => {
+    const local = { ...first, request_id: secondRequest.request_id };
+    expect(mergeConversationEvents([first], [local])).toEqual([first, local]);
+    const missing = { ...first, request_id: undefined };
+    expect(mergeConversationEvents([missing], [missing])).toEqual([missing, missing]);
+    expect(mergeConversationEvents([first], [{ ...first, type: 'ui.argus' }])).toHaveLength(2);
   });
 });

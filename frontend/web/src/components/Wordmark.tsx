@@ -1,4 +1,4 @@
-export function ArgusMark({ size, className = 'text-ink' }: { size: number; className?: string }) {
+export function ArgusMark({ size, className = 'text-ink' }: { size: number | string; className?: string }) {
   return (
     <svg data-logo="rounded-mark" viewBox="0 0 512 512" role="img" aria-label="Argus" style={{ width: size, height: size }} className={`argus-brand-mark shrink-0 ${className}`}>
       <path d="M352 112q0-30 30-30h28q30 0 30 30v320h-88v-52q-46 62-129 62Q66 442 66 266T228 88q80 0 124 56v-32ZM140 266q46-80 102-80t110 80q-54 80-110 80t-102-80Z" fill="rgb(var(--brand-body))" fillRule="evenodd" />

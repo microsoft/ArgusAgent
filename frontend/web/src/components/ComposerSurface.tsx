@@ -1,15 +1,18 @@
-import { useEffect, type ChangeEventHandler, type ReactNode, type RefObject, type TextareaHTMLAttributes } from 'react';
-import { ArrowUp, Paperclip, Square, X } from 'lucide-react';
+import { useLayoutEffect, useRef, type ChangeEventHandler, type ReactNode, type RefObject, type TextareaHTMLAttributes } from 'react';
+import { ArrowUp, Paperclip, X } from 'lucide-react';
 import { useI18n } from '../i18n';
-import { MESSAGE_ATTACHMENT_ACCEPT, MESSAGE_TEXT_MAX_CHARS } from '../lib/attachments';
+import { MESSAGE_TEXT_MAX_CHARS } from '../lib/attachments';
 import { isImeComposing } from '../lib/ime';
 import { referenceText, splitDraft } from '../map/presentation';
+import { useAutosizeTextarea } from '../useAutosizeTextarea';
 import './composer.css';
 
-/** One visual/input surface for the ordinary conversation and research map. */
+const MIRRORED = ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'marginTop', 'marginBottom', 'maxHeight'] as const;
+
+/** The main conversation input. */
 export function ComposerSurface({
-  value, onChange, inputRef, fileInputRef, onFiles, inputProps, onSend, onCancel,
-  pending, disabled = false, controls,
+  value, onChange, inputRef, fileInputRef, onFiles, inputProps, onSend,
+  pending, disabled = false, controls, sendLabel, ghost, onAcceptGhost,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -18,33 +21,28 @@ export function ComposerSurface({
   onFiles: ChangeEventHandler<HTMLInputElement>;
   inputProps: Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, 'value' | 'onChange' | 'ref'>;
   onSend: () => void;
-  onCancel: () => void;
   pending: boolean;
   disabled?: boolean;
   controls?: ReactNode;
+  /** Overrides the send button's name, e.g. when it will wait for uploads. */
+  sendLabel?: string;
+  /** The gray rest of the line after the caret; the parent's Tab takes it. */
+  ghost?: string;
+  onAcceptGhost?: () => void;
 }) {
   const { t, locale } = useI18n();
   const zh = locale === 'zh-CN';
   const { refs, text } = splitDraft(value);
   const tooLong = value.length > MESSAGE_TEXT_MAX_CHARS;
-  useEffect(() => {
-    const element = inputRef.current;
-    if (!element) return;
-    const resize = () => {
-      if (!element.getClientRects().length) return;
-      element.style.height = '0px';
-      element.style.height = `${Math.min(132, Math.max(28, element.scrollHeight))}px`;
-    };
-    resize();
-    let width = element.clientWidth;
-    const observer = new ResizeObserver(() => {
-      if (element.clientWidth === width) return;
-      width = element.clientWidth;
-      resize();
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [inputRef, text]);
+  useAutosizeTextarea(inputRef, text, 28, 132);
+  const ghostRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const mirror = ghostRef.current;
+    if (!mirror || !inputRef.current) return;
+    // The gray suggestion uses the same typography as the input.
+    const style = getComputedStyle(inputRef.current);
+    for (const name of MIRRORED) mirror.style[name] = style[name];
+  }, [ghost, inputRef]);
   return (
     <div className="composer-surface" data-pending={pending}>
       {refs.length > 0 && <div className="map-reference-chips">
@@ -53,24 +51,28 @@ export function ComposerSurface({
           <button type="button" aria-label={zh ? '移除引用' : 'Remove reference'} onClick={() => onChange(refs.filter((_, i) => i !== index).map(referenceText).join('') + text)}><X size={12} /></button>
         </span>)}
       </div>}
-      <form className="map-composer" onSubmit={(event) => { event.preventDefault(); if (!pending && !disabled && !tooLong) onSend(); }}>
-        <input ref={fileInputRef} type="file" multiple accept={MESSAGE_ATTACHMENT_ACCEPT} hidden disabled={disabled || pending} onChange={onFiles} />
+      {/* A message sent while a reply runs is a follow-up, answered after it. */}
+      <form className="map-composer" onSubmit={(event) => { event.preventDefault(); if (!disabled && !tooLong) onSend(); }}>
+        <input ref={fileInputRef} type="file" multiple hidden disabled={disabled || pending} onChange={onFiles} />
         <button type="button" className="map-composer-brand map-attach" aria-label={t('chat.attach')} title={t('chat.attach')} disabled={disabled || pending} onClick={() => fileInputRef.current?.click()}>
-          <Paperclip size={19} strokeWidth={1.6} />
+          <span aria-hidden="true"><Paperclip size={22} /></span>
         </button>
-        <textarea {...inputProps} ref={inputRef} rows={1} value={text} disabled={disabled}
-          onChange={(event) => onChange(refs.map(referenceText).join('') + event.target.value)}
-          onKeyDown={(event) => {
-            if (tooLong && event.key === 'Enter' && !event.shiftKey && !isImeComposing(event)) { event.preventDefault(); return; }
-            inputProps.onKeyDown?.(event);
-            if (event.defaultPrevented || isImeComposing(event)) return;
-            if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (!pending && !disabled) onSend(); }
-          }} />
-        <button type={pending ? 'button' : 'submit'} onClick={pending ? onCancel : undefined}
-          disabled={disabled || (!pending && (!text.trim() || tooLong))}
-          aria-label={pending ? (zh ? '停止回复' : 'Stop reply') : (zh ? '发送消息' : 'Send message')}
-          className={`map-send ${pending ? 'is-pending' : ''}`}>
-          {pending ? <Square size={15} /> : <ArrowUp size={20} />}
+        <div className="composer-input">
+          <textarea {...inputProps} ref={inputRef} rows={1} value={text} disabled={disabled}
+            onChange={(event) => onChange(refs.map(referenceText).join('') + event.target.value)}
+            onKeyDown={(event) => {
+              if (tooLong && event.key === 'Enter' && !event.shiftKey && !isImeComposing(event)) { event.preventDefault(); return; }
+              inputProps.onKeyDown?.(event);
+              if (event.defaultPrevented || isImeComposing(event)) return;
+              if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (!pending && !disabled) onSend(); }
+            }} />
+          {/* Pressing keeps the focus; only a tap, not a scroll or a long press, takes the text. */}
+          {ghost ? <div ref={ghostRef} className="composer-ghost" aria-hidden="true">{text}<span onPointerDown={(event) => event.preventDefault()} onClick={onAcceptGhost}>{ghost}</span></div> : null}
+        </div>
+        <button type="submit" disabled={disabled || !text.trim() || tooLong}
+          aria-label={sendLabel || (pending ? (zh ? '排队发送，这条回复之后处理' : 'Send, answered after this reply') : (zh ? '发送消息' : 'Send message'))}
+          title={sendLabel} className="map-send">
+          <ArrowUp size={20} />
         </button>
       </form>
       {tooLong && <p role="alert" className="text-xs text-err">{t('chat.messageTooLong')}</p>}

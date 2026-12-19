@@ -23,19 +23,17 @@ function snapshot(): Snapshot {
       display_name: 'Original name',
       objective: 'Study agent reliability',
       last_active: 1,
-      cwd: '/state/projects/s-research1',
+      workdir: '/state/projects/s-research1',
     },
     daemon: {
       alive: false,
       pid: null,
       uptime_seconds: null,
       backend: null,
-      global_daily_cap_usd: null,
     },
     roles: [],
     backlog: [],
-    recent_events: [],
-  };
+    };
 }
 
 interface ProjectIndex {
@@ -46,16 +44,13 @@ interface ProjectIndex {
 function projectIndex(): ProjectIndex {
   return {
     local_cwd: '/workspace/argus',
-    projects: [{
+    projects: [{ workdir: '/workspace/argus',
       id: sid,
       label: 'Original name',
       display_name: 'Original name',
-      objective: 'Study agent reliability',
-      launch_cwd: '/workspace/argus',
       last_active: 1,
       daemon_alive: false,
       daemon_pid: null,
-      uptime_seconds: null,
     }],
   };
 }
@@ -71,8 +66,6 @@ describe('session rename', () => {
         busy={false}
         onClose={() => undefined}
         onRename={async () => true}
-        onStart={async () => true}
-        onStop={async () => true}
         onDelete={async () => true}
       />,
     );
@@ -82,7 +75,30 @@ describe('session rename', () => {
     expect(markup).toContain('type="submit"');
   });
 
-  it('offers immediate verified stop and enables deletion once stopped', () => {
+  it('renders action feedback inside the management dialog before its editable controls', () => {
+    const markup = renderToStaticMarkup(<DaemonManageModal open sid={sid} name="Original name" alive={false}
+      busy={false} onClose={() => undefined} onRename={async () => false} onDelete={async () => false}
+      feedback={<div role="alert">Could not reach Argus</div>} />);
+    expect(markup.indexOf('role="dialog"')).toBeLessThan(markup.indexOf('role="alert"'));
+    expect(markup.indexOf('role="alert"')).toBeLessThan(markup.indexOf('<form'));
+  });
+
+  it('says calls were unpriced or not billed instead of "no spend"', () => {
+    const render = (spend_status: string) => renderToStaticMarkup(
+      <DaemonManageModal open sid={sid} name="Original name" alive={false} busy={false}
+        onClose={() => undefined} onRename={async () => true}
+        onDelete={async () => true}
+        snapshot={{ ...snapshot(), spend_usd: null, spend_status, usage_summary: { call_count: 40, known_cost_usd: 0 } } as unknown as Snapshot} />,
+    );
+    for (const [status, label] of [['unpriced', 'Unpriced'], ['partial', 'Unpriced'], ['not_billed', 'Not billed']]) {
+      const markup = render(status);
+      expect(markup).toContain(label);
+      expect(markup).not.toContain('No spend yet');
+      expect(markup).toContain('40 model calls');
+    }
+  });
+
+  it('leaves run controls in the header and permits deletion once nothing runs', () => {
     const props = {
       open: true,
       sid,
@@ -90,8 +106,6 @@ describe('session rename', () => {
       busy: false,
       onClose: () => undefined,
       onRename: async () => true,
-      onStart: async () => true,
-      onStop: async () => true,
       onDelete: async () => true,
     };
     const running = renderToStaticMarkup(
@@ -101,10 +115,12 @@ describe('session rename', () => {
       <DaemonManageModal {...props} alive={false} />,
     );
 
-    expect(running).toContain('Stop now');
-    expect(running).toContain('Immediately interrupt this verified daemon');
-    expect(stopped).toContain('Stopped');
-    expect(stopped).toContain('Delete…');
+    // Stopping is the header's one Stop; here, a running project cannot be deleted.
+    expect(running).not.toMatch(/Stop now|Resume/);
+    expect(running).toMatch(/<button[^>]*disabled=""[^>]*>Delete/);
+    expect(stopped).not.toContain('Stopped');
+    expect(stopped).not.toContain('Resume');
+    expect(stopped).toContain('Delete');
   });
 
   it('updates the cached session list and header from the persisted server name', () => {

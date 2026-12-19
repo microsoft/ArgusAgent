@@ -131,22 +131,22 @@ test('wall deadline fires even when output keeps arriving', { timeout: 10_000 },
   assert.equal(result.stopKind, 'wall_timeout');
 });
 
-for (const mode of ['line-limit', 'queue-limit', 'text-limit']) {
+for (const mode of ['queue-limit', 'text-limit']) {
   test(`bounds memory for ${mode}`, { timeout: 10_000 }, async () => {
-    const options = mode === 'line-limit' ? { maxLineBytes: 100 } : mode === 'queue-limit' ? { maxBufferedBytes: 1024 } : {};
+    const options = mode === 'queue-limit' ? { maxBufferedBytes: 1024 } : {};
     const { result } = await collect(backend(mode, options), { ...request, maxRetainedTextBytes: 100 });
     assert.equal(result.stopKind, 'output_limit');
     assert.equal(result.turnCompleted, false);
   });
 }
 
-for (const mode of ['descendant', 'inherited-pipe']) {
-  test(`reclaims POSIX ${mode} after parent exit`, { skip: process.platform === 'win32', timeout: 10_000 }, async () => {
+for (const mode of ['descendant', 'detached', 'inherited-pipe']) {
+  test(`a POSIX run waits for the ${mode} job its process left, till its deadline ends it`, { skip: process.platform === 'win32', timeout: 10_000 }, async () => {
     const { result, events } = await collect(backend(mode));
     const event = events.find(item => item.type === 'provider_event' && item.event.type === 'descendant');
     assert.ok(event?.type === 'provider_event');
     await assertTerminated(Number(event.event.pid));
-    assert.equal(result.stopKind, mode === 'inherited-pipe' ? 'transport_error' : null);
+    assert.equal(result.stopKind, 'idle_timeout');
   });
 }
 

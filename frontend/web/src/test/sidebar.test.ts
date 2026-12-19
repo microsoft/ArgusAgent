@@ -4,8 +4,8 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import type { ProjectRow } from '../api';
-import { recommendedSidebarScope, Sidebar } from '../components/Sidebar';
-import type { WorkStatus } from '../lib/workStatus';
+import { recommendedSidebarScope, scopedProjects, Sidebar } from '../components/Sidebar';
+import { projectSpendTotal, spendEstimateLabel } from '../lib/projectOverview';
 
 let queryClient: QueryClient;
 beforeEach(() => {
@@ -13,18 +13,29 @@ beforeEach(() => {
 });
 afterEach(() => queryClient.clear());
 
+const runningStatus = { state: 'running' as const, role: 'engineer', roles: ['engineer'], taskId: '', title: '', foreground: false, reason: '' as const, activityAt: null, label: { 'zh-CN': '团队正在工作', en: 'The team is working' } };
 const rows: ProjectRow[] = [
-  {
-    id: 'local', label: 'Local', display_name: 'Local', objective: '',
-    launch_cwd: '/workspace/local', last_active: 1, daemon_alive: false,
-    daemon_pid: null, uptime_seconds: null,
+  { workdir: '/workspace/local',
+    id: 'local', label: 'Local', display_name: 'Local', last_active: 1, daemon_alive: false,
+    daemon_pid: null,
   },
-  {
-    id: 'remote', label: 'Remote', display_name: 'Remote', objective: '',
-    launch_cwd: '/workspace/remote', last_active: 1, daemon_alive: false,
-    daemon_pid: null, uptime_seconds: null,
+  { workdir: '/workspace/remote',
+    id: 'remote', label: 'Remote', display_name: 'Remote', last_active: 1, daemon_alive: false,
+    daemon_pid: null,
   },
 ];
+
+describe('scopedProjects', () => {
+  it('keeps the chief in view when the list is narrowed to one folder', () => {
+    const chief: ProjectRow = { ...rows[1]!, id: 'chief', workdir: '/home/argus/workspaces/chief', chief: true };
+    const all = [chief, ...rows];
+    const local = all.filter(project => project.workdir === '/workspace/local');
+    expect(scopedProjects(all, local).map(project => project.id)).toEqual(['chief', 'local']);
+    // Listed once, when it also works in that folder.
+    const here = { ...chief, workdir: '/workspace/local' };
+    expect(scopedProjects([here, ...rows], [here, rows[0]!]).map(project => project.id)).toEqual(['chief', 'local']);
+  });
+});
 
 describe('recommendedSidebarScope', () => {
   it('keeps local scope when it contains the active session', () => {
@@ -42,17 +53,14 @@ describe('recommendedSidebarScope', () => {
 
 function sidebarMarkup(
   projects: ProjectRow[],
-  activeWork?: { sessionId: string; status: WorkStatus; connected: boolean },
 ): string {
   return renderToStaticMarkup(
     createElement(QueryClientProvider, { client: queryClient }, createElement(Sidebar, {
       projects: projects.map((project) => ({ ...project, launch_cwd: '/workspace/test', workdir: '/workspace/test' })),
       activeId: projects[0]?.id ?? null,
-      activeWork,
       localCwd: '/workspace/test',
       onSelect: () => undefined,
       onManage: () => undefined,
-      onResume: () => undefined,
       onOpenPanel: () => undefined,
       onNew: () => undefined,
       loading: false,
@@ -64,7 +72,28 @@ function sidebarMarkup(
 }
 
 describe('Sidebar session identity and health', () => {
-  it('shows stable identifiers when unnamed sessions would otherwise look identical', () => {
+  it('uses the same server preview for the project list and shows only the total cost', () => {
+    const markup = sidebarMarkup([
+      { ...rows[0], last_message: 'Excel or CSV?', spend_usd: 1.25, spend_status: 'priced' },
+      { ...rows[1], last_message: 'Model is unavailable', spend_usd: 2, spend_status: 'priced' },
+    ]);
+    for (const text of ['Excel or CSV?', 'Model is unavailable', '≈$3.25', 'Excludes calls in progress']) expect(markup).toContain(text);
+    expect(markup).not.toContain('≈$1.25');
+    expect(markup).toContain('data-project-spend-total');
+  });
+
+  it('keeps unknown and empty costs distinct from a recorded zero, including the total', () => {
+    const priced = { ...rows[0], spend_usd: 1.25, spend_status: 'priced' as const };
+    const unknown = { ...rows[1], spend_usd: null, spend_status: 'unpriced' as const };
+    expect(projectSpendTotal([priced, unknown])).toEqual({ spendUsd: 1.25, spendStatus: 'partial' });
+    expect(spendEstimateLabel(projectSpendTotal([priced, unknown]), false, true)).toBe('≥$1.25');
+    expect(spendEstimateLabel(projectSpendTotal([unknown]), false, true)).toBe('Unpriced');
+    expect(projectSpendTotal([{ ...rows[0], spend_usd: null, spend_status: 'empty' }])).toEqual({ spendUsd: null, spendStatus: 'empty' });
+    expect(projectSpendTotal([{ ...rows[0], spend_usd: 0, spend_status: 'priced' }, unknown])).toEqual({ spendUsd: null, spendStatus: 'partial' });
+    expect(sidebarMarkup([{ ...rows[0], spend_usd: 0, spend_status: 'priced' }, unknown])).toContain('Unpriced');
+    expect(spendEstimateLabel({ spendUsd: 1.25, spendStatus: 'unpriced' }, false, true)).toBe('≥$1.25');
+  });
+  it('keeps stable identifiers in the tooltip when unnamed sessions would otherwise look identical', () => {
     const unnamed = rows.map((project, index) => ({
       ...project,
       id: `session-${index + 1}`,
@@ -74,61 +103,23 @@ describe('Sidebar session identity and health', () => {
 
     const markup = sidebarMarkup(unnamed);
 
-    expect(markup).toContain('title="session-1"');
-    expect(markup).toContain('title="session-2"');
-    expect(markup).toContain('>session-1</span>');
-    expect(markup).toContain('>session-2</span>');
-    expect(markup).toContain('aria-label="Resume"');
+    // The raw id is never the visible name; it stays in each row's tooltip
+    // so otherwise identical unnamed sessions remain distinguishable.
+    expect(markup).toMatch(/title="[^"]*· session-1"/);
+    expect(markup).toMatch(/title="[^"]*· session-2"/);
+    expect(markup).not.toContain('>session-1</span>');
+    expect(markup).not.toContain('>session-2</span>');
     expect(markup).not.toContain('Codex · gpt-5');
   });
 
-  it.each([
-    undefined,
-    'daemon protocol argus.daemon/2 is incompatible with argus.daemon/1',
-    'daemon capabilities missing: manager.directive.v1',
-    'daemon release manifest does not match its loaded source',
-  ])('keeps a real compatibility failure visible: %s', (error) => {
-    const markup = sidebarMarkup([{
-      ...rows[0],
-      daemon_alive: true,
-      daemon_protocol_compatible: false,
-      daemon_protocol_error: error,
-      uptime_seconds: 120,
-    }]);
-
-    expect(markup).toContain('Update required');
-    expect(markup).not.toContain('title="Argus background is online"');
-    expect(markup).not.toContain('Background online · 2m');
-    expect(markup).not.toContain('aria-label="Resume"');
-  });
-
-  it('shows a live older release as running with an optional update', () => {
-    const markup = sidebarMarkup([{
-      ...rows[0],
-      daemon_alive: true,
-      daemon_protocol_compatible: false,
-      daemon_protocol_error: 'daemon release is incompatible with WebAPI release',
-      uptime_seconds: 120,
-    }]);
-
-    expect(markup).toContain('title="Argus background is online"');
-    expect(markup).toContain('Background online · 2m');
-    expect(markup).toContain('Update available');
-    expect(markup).not.toContain('Update required');
-    expect(markup).not.toContain('aria-label="Resume"');
-  });
-
   it('does not show an old release as running after the executor stops', () => {
-    const markup = sidebarMarkup([{
+    const markup = sidebarMarkup([{ work_status: { ...runningStatus, state: 'paused', label: { 'zh-CN': '已停止', en: 'Stopped' } },
       ...rows[0],
       daemon_alive: false,
-      daemon_protocol_compatible: false,
-      daemon_protocol_error: 'daemon release is incompatible with WebAPI release',
-      uptime_seconds: 120,
     }]);
 
-    expect(markup).toContain('title="Background stopped"');
-    expect(markup).not.toContain('Background online · 2m');
+    expect(markup).toContain('title="Stopped"');
+    expect(markup).not.toContain('Working · 2m');
     expect(markup).not.toContain('Update available');
   });
 
@@ -139,23 +130,12 @@ describe('Sidebar session identity and health', () => {
     expect(markup).not.toContain('>/workspace/test</');
   });
 
-  it('shares the selected task state while other rows describe only their background process', () => {
-    const projects = rows.map(row => ({ ...row, daemon_alive: true, uptime_seconds: 120 }));
-    const activeWork = { sessionId: 'local', connected: true, status: {
-      state: 'paused', role: '', taskId: 'author-facts', title: 'Author details',
-      activityAt: null, activityAgeSeconds: null, reason: 'operator_input',
-    } satisfies WorkStatus };
-    const markup = sidebarMarkup(projects, activeWork);
-    expect(markup).toContain('This task is waiting for your reply');
+  it('uses the server status for every project, including one that is not selected', () => {
+    const status = { state: 'paused' as const, role: '', roles: [], taskId: '', title: '', activityAt: null,
+      foreground: false, reason: 'operator_input' as const, label: { 'zh-CN': '等你回答 1 个问题', en: 'Waiting for 1 answer' } };
+    const markup = sidebarMarkup(rows.map(row => ({ ...row, work_status: status })));
+    expect(markup.match(/>Waiting for 1 answer</g)).toHaveLength(2);
     expect(markup).toContain('data-session-work-state="paused"');
-    expect(markup).toContain('Background online · 2m');
-    expect(markup).not.toContain('running · 2m');
-    expect(markup).not.toContain('aria-label="Resume"');
-    const switching = sidebarMarkup(projects, { ...activeWork, sessionId: 'remote' });
-    expect(switching).not.toContain('This task is waiting for your reply');
-    expect(switching).not.toContain('data-session-work-state=');
-    const disconnected = sidebarMarkup(projects, { ...activeWork, connected: false });
-    expect(disconnected).toContain('Live connection lost');
-    expect(disconnected).not.toContain('This task is waiting for your reply');
   });
+
 });

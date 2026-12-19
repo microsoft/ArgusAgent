@@ -8,6 +8,8 @@ export function hasHumanProjectLabel(project: ProjectRow): boolean {
 /** Live work first, then human-labelled work, then recency. */
 export function rankProjects(projects: ProjectRow[]): ProjectRow[] {
   return [...projects].sort((a, b) => {
+    // The chief comes first: the operator's page opens on it.
+    if (Boolean(a.chief) !== Boolean(b.chief)) return a.chief ? -1 : 1;
     if (a.daemon_alive !== b.daemon_alive) return a.daemon_alive ? -1 : 1;
     const aNamed = hasHumanProjectLabel(a);
     const bNamed = hasHumanProjectLabel(b);
@@ -43,20 +45,17 @@ export function resolveProjectSelection(
   };
 }
 
-/** Polling-safe selection: only the first authoritative list may choose a default. */
+/** Only initial selection or a removed project may choose a default; keep the start page open. */
 export function reconcileProjectSelection(
   projects: ProjectRow[],
   current: string | null,
   initialized: boolean,
 ): ProjectSelection {
-  if (initialized) {
-    const id = current?.trim() || null;
-    return { id, requested: id, recovered: false };
-  }
+  if (initialized && !current?.trim()) return { id: null, requested: null, recovered: false };
   return resolveProjectSelection(projects, current);
 }
 
-/** Multi-term project lookup shared by Web and Ink navigation surfaces. */
+/** Multi-term project lookup for web navigation. */
 export function projectMatchesQuery(project: ProjectRow, query: string): boolean {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!terms.length) return true;
@@ -65,7 +64,6 @@ export function projectMatchesQuery(project: ProjectRow, query: string): boolean
     project.id,
     project.label,
     project.display_name,
-    project.objective,
     status,
   ].filter(Boolean).join(' ').toLowerCase();
   return terms.every((term) => text.includes(term));
@@ -97,15 +95,7 @@ export function projectsForLaunchCwd(
   if (includeAll) return projects;
   const root = normalizedPath(cwd);
   return projects.filter((project) => {
-    const launch = (project.launch_cwd || '').trim();
-    if (launch) {
-      const candidate = normalizedPath(launch);
-      return pathContains(candidate, root);
-    }
-    const legacyCwd = (project.cwd || '').trim();
-    if (!legacyCwd) return false;
-    const candidate = normalizedPath(legacyCwd);
-    if (candidate.includes('/.argus-skill/projects/')) return false;
-    return pathContains(candidate, root);
+    const workdir = project.workdir.trim();
+    return Boolean(workdir) && pathContains(normalizedPath(workdir), root);
   });
 }

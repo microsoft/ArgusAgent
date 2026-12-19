@@ -1,0 +1,289 @@
+// The state root: one process owns it (owner.json), and each project is a directory with its
+// current state (project.json, replaced atomically) and its history (events.jsonl, appended).
+// A fact lives in project.json only; events record changes and are never read back as state.
+
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type { DeliverySnapshot, UploadedAttachment } from '@argus/contracts';
+import type { Backend, Role, Step, Usage } from './types.js';
+
+/** `idle`: no letter is waiting for anyone but the operator; `asking`: nothing goes on but what
+ * waits for the operator's answers; `failed`: nothing goes on but what waits for the operator to
+ * resume failed turns; `stopped`: the operator stopped the work, and no turn starts till they
+ * resume it or ask the Manager for more. */
+export type Status = 'working' | 'asking' | 'stopped' | 'failed' | 'idle';
+/** A task opens with a letter to the Engineer and closes with a letter from it, or from its
+ * Reviewer, to anyone but the two of them. */
+export type TaskStatus = 'open' | 'closed';
+export type Holder = 'engineer' | 'reviewer';
+
+export interface Note { from: Role | 'operator'; text: string }
+
+export interface Task {
+  id: string;
+  title: string;
+  /** Who gave it, the Manager or the Planner, and the letter that did: its whole brief. */
+  from: 'manager' | 'planner';
+  objective: string;
+  status: TaskStatus;
+  holder: Holder;
+  /** The last letter on it: what the holder reads next, or for a closed task, its last word. */
+  note: Note | null;
+  /** The tasks it waits for: it starts once they have all closed. */
+  after?: string[];
+  /** Letters to whoever holds it, written while they worked, that their turn could not take: they read them at their next. */
+  unread?: { from: Note['from']; text: string }[];
+  /** Where it works, set as it begins: the workspace itself, or a git worktree of its own when
+   * another open task already works in the workspace (base: the commit it was made from). */
+  place?: 'workspace' | { dir: string; base: string };
+  /** Argus's commits of the task's files, uncommitted ones included: as the task began, as it was last
+   * handed to its Reviewer (`last`), and the one before that (`before`). */
+  frozen?: { start: string; last?: string; before?: string };
+}
+
+/** A question to the operator: its asker, the task's holder or the Planner, waits for the answer. */
+export interface Question {
+  role: Role;
+  task: string | null;
+  /** The asker's letter. */
+  question: string;
+}
+
+/** A turn that failed: its role waits, on its task if it was on one, till the operator resumes the
+ * work; the rest of the work goes on. */
+export interface Failure {
+  role: Role;
+  task: string | null;
+  error: string;
+  /** The model service wants paying before it serves another turn: resuming waits for that. */
+  unpaid?: true;
+}
+
+export interface OperatorMessage { text: string; request_id?: string; attachments?: UploadedAttachment[] }
+
+/** Team letters have a durable identity independent of their text or recipient's session. */
+export type ManagerLetter = string | (OperatorMessage & { input_id?: string });
+
+export interface Project {
+  id: string;
+  created: string;
+  workdir: string;
+  request: string;
+  /** The first operator message's request id; absent in older projects. */
+  requestId?: string;
+  backend: Backend;
+  /** Pinned for every role; null in records made before the default was resolved. */
+  model: string | null;
+  /** Automatic selection is resolved afresh for a new project; model above stays pinned here. */
+  modelAutomatic?: boolean;
+  /** The reasoning effort of every call, in the backend's word for it; absent, the backend's default. */
+  effort?: string;
+  /** A role's own reasoning effort, where the operator set one: its calls use it in place of `effort`. */
+  efforts?: Partial<Record<Role, string>>;
+  /** Tokens of context past which a role's session is replaced by a fresh one, which searches the old
+   * one's record for what it needs instead of reading it all again at every step; absent, never. */
+  freshAt?: number;
+  /** Each session's context at its last step, by the session's key, as its backend reported it. */
+  contexts?: Record<string, number>;
+  /** Where the project is published: a GitHub `owner/repo` or a git URL; Argus pushes the workspace's
+   * branches there, and its page of the work to a branch of its own. Absent, nowhere. */
+  publish?: string;
+  /** Sessions whose task's worktree was removed: each goes on in a fresh session that searches its record. */
+  moved?: string[];
+  /** A role's own model, one of the project's backend, where the operator set one: its calls use it in place of `model`. */
+  models?: Partial<Record<Role, string>>;
+  /** The project's name: the operator's, or fixed by the first request's Manager turn;
+   * absent, the page names it by its request. */
+  name?: string;
+  status: Status;
+  /** Why the last call failed, while a failed turn waits. */
+  error: string | null;
+  /** The operator's open questions, one per asker at most; the rest of the work goes on. */
+  questions: Question[];
+  /** The failed turns that wait for the operator to resume the work. */
+  failures?: Failure[];
+  /** How often the Manager has sent a failed turn on by writing to it, per task id ('planner' for the Planner). */
+  sentOn?: Record<string, number>;
+  tasks: Task[];
+  /** Letters to the Planner, which it reads as they come. */
+  inbox: string[];
+  /** Hand-overs inside the Planner's tasks as the work goes, and letters it was only copied on: what it reads beside its next letter,
+   * which they do not wake it for. */
+  beside?: string[];
+  /** Letters to the Manager, the operator's and the team's, that no Manager turn has taken yet. */
+  forManager?: ManagerLetter[];
+  /** Backend session per role: manager, planner, <task>.engineer. Review turns start afresh. */
+  sessions: Record<string, string>;
+  /** For each session, a digest of the standing instructions it was last given: a resumed session
+   * is not given them again by its backend, so a change goes in its next prompt. */
+  instructed?: Record<string, string>;
+  /** The versions kept of each file a result was delivered with, oldest first: copies in delivered/. */
+  delivered?: Record<string, string[]>;
+  /** The operator's chief: one project above the others, whose roles read every project's record. */
+  chief?: true;
+  /** A message Argus sends the project every day at `at` (HH:MM, UTC), as if the operator wrote it then. */
+  repeat?: Repeat;
+  /** A message Argus sends the project every `hours` hours, counted from midnight UTC. */
+  every?: Every;
+  /** The chief's: what Argus sends it when another project's work comes to rest, which project and how after it. */
+  onRest?: string;
+}
+
+export interface Repeat { at: string; text: string }
+export interface Every { hours: number; text: string }
+
+export type FlowEvent =
+  /** The operator's words: to the Manager, or to the role whose question they answer. */
+  | ({ type: 'message'; from: 'operator'; to?: Role; task?: string } & OperatorMessage)
+  /** Manager turns name their input. Planner turns count the inbox prefix they actually read;
+   * form corrections retain that count, even when more letters arrive meanwhile. */
+  | { type: 'call.start'; role: Role; task?: string; answers?: string; input_id?: string; planner_inputs?: number }
+  | { type: 'call.end'; role: Role; task?: string; callId: string; threadId: string | null; completed: boolean;
+      error: string | null; model: string | null; usage: Usage | null; ms: number;
+      /** Argus ended the turn to hand it the letters it was sent; it goes on at once, in its session. Not a failure. */
+      cut?: 'letters' }
+  /** A delivered result's files (`open`), each as it was then (`snapshots`). */
+  | { type: 'handoff'; role: Role; task?: string; to: string; letter: string; open?: string[]; snapshots?: DeliverySnapshot[]; title?: string; answers?: string; input_id?: string }
+  /** A letter written during a turn, to its readers and copied to others, as the work goes on. */
+  | { type: 'letter'; role: Role; task?: string; to: string[]; cc: string[]; text: string }
+  | { type: 'task.added'; task: Task }
+  | { type: 'task.closed'; task: string }
+  | { type: 'task.worktree'; task: string; dir?: string; base?: string; removed?: true; kept?: true; error?: string }
+  /** A session past the project's limit of context, replaced by a fresh one; `calls` hold its record. */
+  | { type: 'published'; remote: string; pushed: string[]; rejected: string[]; error?: string }
+  | { type: 'letters.delivered'; task: string; role: Role; letters: number }
+  /** The Manager's letter sent a failed turn on (its task's, or the Planner's), the `times`-th time for it. */
+  | { type: 'sent.on'; by: 'manager'; task?: string; role?: Role; times: number }
+  | { type: 'session.fresh'; role: Role; task?: string; context: number | 'moved'; calls: string[] }
+  | ({ type: 'step'; role: Role; task?: string } & Step)
+  | { type: 'status'; status: Status; error?: string };
+
+/** A project's id, and the name of its directory: `p-` and hex. */
+export const PROJECT_ID = /^p-[0-9a-f]+$/;
+
+/** The state root: $ARGUS_HOME, absolute, or ~/.argus. */
+export const argusHome = (): string => resolve(process.env.ARGUS_HOME || join(homedir(), '.argus'));
+
+export class Store {
+  constructor(readonly home = argusHome()) {}
+
+  dir(id: string): string { return join(this.home, 'projects', id); }
+
+  /** Take the state root for this process; the returned function gives it back. */
+  own(): () => void {
+    mkdirSync(this.home, { recursive: true });
+    const path = join(this.home, 'owner.json');
+    for (;;) {
+      try {
+        writeFileSync(path, JSON.stringify({ pid: process.pid, started: new Date().toISOString() }) + '\n', { flag: 'wx' });
+        return () => { if (ownerPid(path) === process.pid) rmSync(path, { force: true }); };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      const pid = ownerPid(path);
+      if (pid !== null && alive(pid)) throw new Error(`${this.home} is in use by process ${pid}`);
+      rmSync(path, { force: true });
+    }
+  }
+
+  /** A new project; without a workdir it works in its own under $ARGUS_HOME/workspaces. */
+  create(init: Pick<Project, 'workdir' | 'request' | 'backend' | 'model' | 'modelAutomatic' | 'effort' | 'efforts' | 'models'>): Project {
+    const id = `p-${randomBytes(4).toString('hex')}`;
+    const project: Project = {
+      id, created: new Date().toISOString(), ...init, workdir: init.workdir || join(this.home, 'workspaces', id),
+      modelAutomatic: init.modelAutomatic ?? init.model === null,
+      status: 'idle', error: null, questions: [], tasks: [], inbox: [], sessions: {},
+    };
+    mkdirSync(project.workdir, { recursive: true });
+    mkdirSync(join(this.dir(id), 'calls'), { recursive: true });
+    this.save(project);
+    return project;
+  }
+
+  /** The operator's chief, made when there is none: a project above the others, one per state root,
+   * which does nothing till the operator tells it what they need. Settings as a new project's. */
+  chief(init: Pick<Project, 'backend' | 'model'>): Project {
+    const there = this.list().find(project => project.chief);
+    if (there) return there;
+    const recent = this.list().at(-1);
+    const modelAutomatic = recent?.modelAutomatic ?? (recent ?? init).model === null;
+    const made: Project = { ...this.create({ workdir: '', request: '', backend: (recent ?? init).backend,
+      model: modelAutomatic ? null : (recent ?? init).model, modelAutomatic, ...inherited(recent) }), chief: true };
+    this.save(made);
+    return made;
+  }
+
+  load(id: string): Project {
+    const { question, ...project } = JSON.parse(readFileSync(join(this.dir(id), 'project.json'), 'utf8')) as Project & { question?: Question | null };
+    // A record from before there could be several questions holds its one as `question`.
+    return { ...project, questions: project.questions ?? (question ? [question] : []) };
+  }
+
+  save(project: Project): void {
+    const path = join(this.dir(project.id), 'project.json');
+    writeFileSync(`${path}.${process.pid}.tmp`, JSON.stringify(project, null, 2) + '\n');
+    replace(`${path}.${process.pid}.tmp`, path);
+  }
+
+  append(id: string, event: FlowEvent): void {
+    const path = join(this.dir(id), 'events.jsonl');
+    // A line cut short (a crash, a full disk) is ended first, so it alone is lost, not the line after it.
+    appendFileSync(path, `${endsLine(path) ? '' : '\n'}${JSON.stringify({ ts: new Date().toISOString(), ...event })}\n`);
+  }
+
+  list(): Project[] {
+    let ids: string[];
+    try { ids = readdirSync(join(this.home, 'projects')); } catch { return []; }
+    return ids.filter(id => PROJECT_ID.test(id)).map(id => this.load(id)).sort((a, b) => a.created.localeCompare(b.created));
+  }
+}
+
+/** What a new project takes from the one made before it, beside its backend and model: its effort, and each role's own effort and model. */
+export const inherited = (recent: Project | undefined): Pick<Project, 'effort' | 'efforts' | 'models'> => ({
+  ...recent?.effort ? { effort: recent.effort } : {}, ...recent?.efforts && Object.keys(recent.efforts).length ? { efforts: { ...recent.efforts } } : {},
+  ...recent?.models && Object.keys(recent.models).length ? { models: { ...recent.models } } : {},
+});
+
+/** The model of a role's calls: its own where one is set, else the project's; none, the backend's choice. */
+export const modelOf = (project: Pick<Project, 'model' | 'models'>, role: Role): string | null => project.models?.[role] ?? project.model;
+
+/** The reasoning effort of a role's calls: its own where one is set, else the project's. */
+export const effortOf = (project: Pick<Project, 'effort' | 'efforts'>, role: Role): string | undefined => project.efforts?.[role] ?? project.effort;
+
+/** Whether a file is missing, empty, or ends its last line. */
+function endsLine(path: string): boolean {
+  let file: number;
+  try { file = openSync(path, 'r'); } catch { return true; }
+  try {
+    const { size } = fstatSync(file);
+    const last = Buffer.alloc(1);
+    return size === 0 || readSync(file, last, 0, 1, size - 1) === 1 && last[0] === 0x0a;
+  } finally { closeSync(file); }
+}
+
+const pause = new Int32Array(new SharedArrayBuffer(4));
+
+/** Rename `from` over `to`. Windows refuses while another program (a virus scanner, an indexer)
+ * has `to` open, which lasts a moment: it is tried again for up to two seconds. */
+function replace(from: string, to: string): void {
+  for (let waited = 0; ; waited += 20) {
+    try { renameSync(from, to); return; } catch (error) {
+      const busy = ['EPERM', 'EACCES', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '');
+      if (process.platform !== 'win32' || !busy || waited >= 2_000) throw error;
+      Atomics.wait(pause, 0, 0, 20);
+    }
+  }
+}
+
+function ownerPid(path: string): number | null {
+  try { return (JSON.parse(readFileSync(path, 'utf8')) as { pid: number }).pid; } catch { return null; }
+}
+
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+/** Who asked a question, which names it: an asker has one open at most, since asking holds them. */
+export const asker = ({ role, task }: { role: string; task?: string | null }): string => task ? `${role}-${task}` : role;

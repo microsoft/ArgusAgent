@@ -1,24 +1,31 @@
+import { MoreHorizontal } from 'lucide-react';
 import { WorkspaceHeader } from './WorkspaceShell';
 import { SessionWorkdir } from './SessionWorkdir';
-import type { Snapshot, EventMsg } from '../api';
-import type { MissionView } from '../../../core/src/types';
-import { theme } from '../lib/theme';
+import type { Snapshot } from '../api';
 import { roleLabel } from '../lib/enumLabels';
-import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import { faPause, faPlay } from '@fortawesome/free-solid-svg-icons';
-import { DaemonSpendBadge } from './DaemonSpendBadge';
+import { PHASE_TONE, RunControl, teamPhase } from './TeamControls';
 import { useI18n } from '../i18n';
 import { currentWorkStatus, workStatusLabel } from '../lib/workStatus';
+import { relativizeWorkspacePaths } from '../lib/workspacePaths';
+import { clockOf } from '../lib/format';
+import { SPEND_ESTIMATE_HINT, spendEstimateLabel } from '../lib/projectOverview';
+import { shownName } from '../lib/daily';
 
 export type ThemeMode = 'light' | 'dark';
 
 const ACTIVE_STATUSES = new Set(['running', 'in_progress', 'claimed']);
 
+/** Status = one small dot + words; colour lives only on the dot. */
+
 export function TopBar({
   snap,
   streamOk,
   onStart,
+  onFocusComposer,
   onStop,
+  pending = false,
+  showRunControl = true,
+  showStatus = true,
   onManage,
   onOpenSessions,
   mobileView,
@@ -26,13 +33,19 @@ export function TopBar({
   busy,
   snapshotStale = false,
   readOnly = false,
-  missionView,
-  events = [],
 }: {
   snap: Snapshot;
   streamOk: boolean;
   onStart: () => void;
+  onFocusComposer?: () => void;
+  /** Stops the work under way at once; the control says first what that interrupts. */
   onStop: () => void;
+  /** A message sent is waiting for its reply. */
+  pending?: boolean;
+  /** The map already carries this control beside its team status. */
+  showRunControl?: boolean;
+  /** The map carries the project's status beside its run control. */
+  showStatus?: boolean;
   onManage: () => void;
   onOpenSessions?: () => void;
   mobileView?: 'activity' | 'preview';
@@ -40,131 +53,91 @@ export function TopBar({
   busy: boolean;
   snapshotStale?: boolean;
   readOnly?: boolean;
-  missionView?: MissionView | null;
-  events?: EventMsg[];
 }) {
   const { t, locale } = useI18n();
-  const work = currentWorkStatus(snap, missionView, events);
-  const missionTerminal = ['complete', 'completed', 'done', 'success'].includes(
-    String(missionView?.mission.status || '').toLowerCase(),
-  );
+  const work = currentWorkStatus(snap);
   const roleName = work.role || 'manager';
   const roleActive = work.state === 'running' && streamOk && !snapshotStale;
+  const title = snap.session.display_name || snap.session.objective.split('\n')[0] || shownName(snap.session, locale === 'zh-CN', t('sidebar.unnamedSession'));
   const activeItem = snap.backlog.find((item) => ACTIVE_STATUSES.has(item.status));
-  const focus = work.title
+  const focus = relativizeWorkspacePaths(work.title
     || activeItem?.title
-    || activeItem?.objective
-    || (missionTerminal ? missionView?.mission.summary || missionView?.mission.title : '')
     || snap.session.objective
-    || '';
-  const degraded = Boolean(snap.partial || snap.observability?.slo.status === 'degraded');
-  const spendUsd = typeof snap.spend_usd === 'number' ? snap.spend_usd : snap.usage_summary?.known_cost_usd ?? 0;
-  const externalDaemon = snap.daemon.alive && snap.daemon.control_available === false;
-  // A foreground request (a direct answer or a one-agent task) runs without
-  // the daemon; offering "Run" then reads as if nothing had started.
-  const foregroundWork = !snap.daemon.alive && ['running', 'waiting'].includes(currentWorkStatus(snap, missionView, events).state);
-  const daemonActionLabel = externalDaemon
-    ? t('topbar.externallyManaged')
-    : snap.daemon.alive
-    ? t('topbar.pauseDaemon')
-    : foregroundWork
-    ? t('topbar.working')
-    : t('topbar.runDaemon');
-  const healthTitle = degraded
-    ? [
-        ...(snap.diagnostics ?? []).map((item) => `${item.section}: ${item.message}`),
-        ...(snap.observability?.slo.violations ?? []),
-      ].join('\n') || t('common.degraded')
-    : snapshotStale
+    || '', snap.session.workdir);
+  const phase = teamPhase(work);
+  const statusWords = workStatusLabel(work, locale);
+  const activityAt = work.activityAt ?? snap.session.last_active;
+  const spendLabel = spendEstimateLabel({ spendUsd: snap.spend_usd ?? null, spendStatus: snap.spend_status }, locale === 'zh-CN', true);
+  const healthTitle = snapshotStale
     ? t('common.stale')
     : streamOk
     ? t('common.live')
     : t('common.reconnecting');
 
   return (
-    <WorkspaceHeader>
-      {onOpenSessions ? (
-        <button type="button" onClick={onOpenSessions} aria-label={t('topbar.openSessions')} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-ink-faint hover:bg-bg hover:text-ink lg:hidden">
-          <svg viewBox="0 0 16 16" aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.25">
-            <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
-          </svg>
-        </button>
-      ) : null}
-      <div className="topbar-heading flex min-w-0 flex-1 flex-col justify-center gap-0.5">
-        <div className="topbar-title min-w-0 truncate text-sm font-semibold text-ink" title={snap.session.display_name || snap.session.id}>
-          {snap.session.display_name || snap.session.id}
-        </div>
-        <div className="flex min-w-0 items-center gap-2">
-          {roleActive ? <span
-            data-role-dot={roleName}
-            aria-label={t('topbar.roleActive', { role: roleLabel(roleName, t) })}
-            className="h-2 w-2 shrink-0 animate-pulse rounded-full motion-reduce:animate-none"
-            style={{ background: theme.role[roleName] || 'rgb(var(--ink-faint))' }}
-          /> : null}
-          {roleActive || focus ? <span className="shrink-0 text-[10px] font-medium text-ink-dim">{!streamOk ? t('common.reconnecting') : snapshotStale ? t('common.stale') : workStatusLabel(work, locale)}</span> : null}
-          <SessionWorkdir session={snap.session} />
-        </div>
+    <WorkspaceHeader className="project-header">
+      <h1 className="topbar-title min-w-0 truncate text-[20px] font-semibold leading-7 tracking-[-0.015em] text-ink" title={title}>
+        {title}
+      </h1>
+      <div className={showStatus ? "topbar-status min-w-0 items-center text-xs text-ink-faint" : "sr-only"} title={focus ? `${statusWords} · ${focus}` : statusWords}>
+        {showStatus && <span
+          className="status-dot"
+          data-tone={!streamOk || snapshotStale ? 'idle' : PHASE_TONE[phase]}
+          data-role-dot={roleActive ? roleName : undefined}
+          aria-label={roleActive ? t('topbar.roleActive', { role: roleLabel(roleName, t) }) : undefined}
+          aria-hidden={roleActive ? undefined : true}
+        />}
+        <span role="status" className="topbar-work-status text-ink-dim">{statusWords}</span>
+        {showStatus && activityAt ? <><span aria-hidden="true">·</span><time dateTime={new Date(activityAt * 1000).toISOString()}>{clockOf({ ts: activityAt })}</time></> : null}
+        {showStatus && spendLabel ? <><span aria-hidden="true">·</span><span title={SPEND_ESTIMATE_HINT[locale === 'zh-CN' ? 'zh' : 'en']}>{spendLabel}</span></> : null}
+        {showStatus && <div className="hidden sm:block"><SessionWorkdir session={snap.session} /></div>}
       </div>
-      <span
-        title={healthTitle}
-        className={`h-2 w-2 shrink-0 rounded-full transition-shadow duration-150 ${
-          degraded || snapshotStale
-            ? 'bg-err ring-1 ring-err/30 ring-offset-1 ring-offset-panel'
-            : streamOk
-            ? 'bg-ok ring-1 ring-ok/30 ring-offset-1 ring-offset-panel'
-            : 'bg-ink-faint/50'
-        }`}
-      >
-        <span className="sr-only">{healthTitle}</span>
-      </span>
-      {spendUsd > 0 ? <DaemonSpendBadge
-        settledUsd={snap.spend_usd}
-        knownUsd={snap.usage_summary?.known_cost_usd}
-        status={snap.spend_status}
-        calls={snap.usage_summary?.call_count}
-        premiumRequests={snap.usage_summary?.premium_requests}
-        live={snap.daemon.alive}
-        compact
-      /> : null}
-      {onToggleMobileView ? (
-        <button
-          type="button"
-          onClick={onToggleMobileView}
-          aria-label={mobileView === 'activity' ? t('topbar.showPreview') : t('topbar.showActivity')}
-          title={mobileView === 'activity' ? t('topbar.showPreview') : t('topbar.showActivity')}
-          className="icon-control flex h-8 w-8 shrink-0 items-center justify-center lg:hidden"
+      <div className="topbar-actions flex shrink-0 items-center gap-2 sm:gap-3">
+        {onOpenSessions ? (
+          <button type="button" onClick={onOpenSessions} aria-label={t('topbar.openSessions')} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-ink-faint hover:bg-bg hover:text-ink lg:hidden">
+            <svg viewBox="0 0 16 16" aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.25">
+              <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+            </svg>
+          </button>
+        ) : null}
+        {snapshotStale || !streamOk ? <span
+          title={healthTitle}
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${snapshotStale ? 'bg-err' : 'bg-silver'}`}
         >
-          <svg viewBox="0 0 16 16" aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.25">
-            {mobileView === 'activity'
-              ? <><rect x="2" y="2.5" width="12" height="11" rx="1.5" /><path d="M9.5 2.75v10.5" /></>
-              : <path d="M3 4h10M3 8h10M3 12h7" />}
-          </svg>
-        </button>
-      ) : null}
-      {!readOnly ? (
-        <>
+          <span className="sr-only">{healthTitle}</span>
+        </span> : <span className="sr-only">{healthTitle}</span>}
+        {onToggleMobileView ? (
           <button
             type="button"
-            disabled={busy || externalDaemon || foregroundWork}
-            onClick={snap.daemon.alive ? onStop : onStart}
-            aria-label={daemonActionLabel}
-            title={externalDaemon ? t('topbar.externalDaemonHint') : daemonActionLabel}
-            className="compact-control flex h-8 shrink-0 items-center gap-1 px-2 disabled:opacity-40"
+            onClick={onToggleMobileView}
+            aria-label={mobileView === 'activity' ? t('topbar.showPreview') : t('topbar.showActivity')}
+            title={mobileView === 'activity' ? t('topbar.showPreview') : t('topbar.showActivity')}
+            className="icon-control flex h-8 w-8 shrink-0 items-center justify-center lg:hidden"
           >
-            <FontAwesomeIcon icon={snap.daemon.alive ? faPause : faPlay} className="h-3 w-3" />
-            <span className="hidden sm:inline">{externalDaemon ? t('common.external') : snap.daemon.alive ? t('common.pause') : foregroundWork ? t('common.working') : t('common.run')}</span>
+            <svg viewBox="0 0 16 16" aria-hidden="true" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.25">
+              {mobileView === 'activity'
+                ? <><rect x="2" y="2.5" width="12" height="11" rx="1.5" /><path d="M9.5 2.75v10.5" /></>
+                : <path d="M3 4h10M3 8h10M3 12h7" />}
+            </svg>
           </button>
-          <button
-            type="button"
-            aria-label={t('topbar.manageSession')}
-            title={t('topbar.manageSession')}
-            onClick={onManage}
-            className="icon-control flex h-8 w-8 shrink-0 items-center justify-center text-sm tracking-widest"
-          >
-            ···
-          </button>
-        </>
-      ) : null}
+        ) : null}
+        {!readOnly ? (
+          <>
+            {showRunControl && <RunControl snapshot={snap} pending={pending} busy={busy} onStop={onStop} onResume={onStart} onFocusComposer={onFocusComposer}
+              className="compact-control flex h-8 shrink-0 items-center gap-1 px-2 text-err disabled:opacity-40"
+              resumeClassName="brand-button brand-button-primary flex h-8 shrink-0 items-center gap-1.5 px-3 disabled:opacity-40" />}
+            <button
+              type="button"
+              aria-label={t('topbar.manageSession')}
+              title={t('topbar.manageSession')}
+              onClick={onManage}
+              className="icon-control flex h-8 w-8 shrink-0 items-center justify-center text-ink-dim"
+            >
+              <MoreHorizontal size={18} aria-hidden="true" />
+            </button>
+          </>
+        ) : null}
+      </div>
     </WorkspaceHeader>
   );
 }

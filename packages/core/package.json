@@ -1,0 +1,16 @@
+{
+  "name": "@lbx154/argus",
+  "version": "0.4.1",
+  "description": "A research and engineering team of AI agents, run from a web cockpit on your machine.",
+  "license": "MIT",
+  "type": "module",
+  "bin": { "argus": "dist/argus.mjs" },
+  "files": ["dist/argus.mjs", "prompts", "skills", "starter", "web"],
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node --experimental-strip-types scripts/bundle.ts",
+    "web": "node --experimental-strip-types scripts/web.ts",
+    "prepack": "npm --prefix ../.. run build && npm run web"
+  },
+  "devDependencies": { "@argus/contracts": "0.4.1", "@argus/runtime": "0.4.1" }
+}

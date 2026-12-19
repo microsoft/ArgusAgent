@@ -1,11 +1,11 @@
 # Unattended daemon operation
 
-The server owns work. A browser, TUI or SSH session is a client of that server;
+The server owns work. A browser or SSH session is a client of that server;
 disconnecting it must not stop an already accepted background task.
 
 ```mermaid
 flowchart LR
-  Client[Web / TUI / SSH client] --> API[Server API]
+  Client[Web / SSH client] --> API[Server API]
   API --> Queue[Persistent project backlog]
   Queue --> Daemon[Independent daemon]
   Daemon --> Run[Task execution owner]
@@ -15,34 +15,24 @@ flowchart LR
 
 Argus's production Python daemon already implements this separation. On POSIX,
 the background launcher double-forks, creates a new session, redirects standard
-streams to logs and ignores SIGHUP. The TUI defaults to `--exit-policy detach`.
-Closing it does not issue a stop command to the current project daemon.
-`stop-api` and `stop-all` are explicit alternate exit policies.
+streams to logs and ignores SIGHUP. Closing the browser does not issue a stop
+command to the current project daemon.
 
 For an existing project, run the commands from its workspace:
 
 ```sh
-argus --daemon --resume PROJECT_ID
-argus --status --resume PROJECT_ID
+python -m argus --daemon --resume PROJECT_ID
+python -m argus --status --resume PROJECT_ID
 ```
 
 `--daemon` drains the backlog in the background. `--continuous` enables generation
 of further work; `--resume-continuous` restores an already armed, persisted
 campaign. A background worker does not require a connected human, but still
-honors budgets, explicit pauses and operator decisions.
+honors explicit pauses and operator decisions.
 
-Registered background work normally finishes before independent Reviewer
-evaluation. Waiting does not approve the result: the Engineer consumes the
-terminal output and the Reviewer still decides whether the task is complete.
-Set `ARGUS_SKILL_REVIEW_BACKGROUND_LAUNCHES=1` before starting the worker only
-when a separate launch review is needed; it does not replace result review.
-
-Automatic budget-pause recovery checks both the host cost/token limits and,
-when a configured role uses Copilot, its local daily premium/call caps. While
-those caps remain exhausted, the task stays paused without a new attempt or
-provider-call reservation. Raising the cap or starting a new accounting day
-allows the normal resume path to recheck admission. Provider cooldowns and
-explicit operator pauses keep their separate behavior.
+A long job runs inside the Engineer's own turn: the Engineer starts it, waits
+for it with blocking commands, reads the result, and only then hands off. The
+Reviewer judges the finished result, never a launch.
 
 ## Linux service supervision
 
@@ -59,7 +49,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/srv/workspaces/my-project
-ExecStart=/srv/Argus/.venv/bin/argus --daemon-fg --resume PROJECT_ID --life-dir /srv/argus-state --resume-continuous
+ExecStart=/srv/Argus/.venv/bin/python -m argus --daemon-fg --resume PROJECT_ID --life-dir /srv/argus-state --resume-continuous
 Restart=on-failure
 RestartSec=5
 KillMode=control-group
@@ -100,8 +90,8 @@ TypeScript migration.
 
 ## Execution ownership during TypeScript migration
 
-The production daemon/backlog are still Python. `BudgetedPiBackend` is the opt-in
-TS execution primitive. Its OS process guard watches a **private pipe from the
+The production daemon/backlog are still Python. The TypeScript `PiBackend` can
+run under an OS process guard. That guard watches a **private pipe from the
 execution owner**. It never watches browser connections, the terminal's stdin or
 an SSH session. A detached Node owner keeps that pipe open after its launcher
 has exited.
@@ -114,20 +104,17 @@ stops the run. The read API's per-request worker cancellation affects queries,
 not daemon work.
 
 If the execution owner dies, the guard reclaims its temporary provider process
-tree and the budget owner retains unconfirmed spending. On daemon restart, use
-the persistent backlog and existing reconciliation rules. An interrupted provider
-call is not resumed from CPU/RAM state or blindly retried as a free call. Unknown
-costs may pause admission under the configured policy until reconciled.
+tree. On daemon restart, use the persistent backlog. An interrupted provider
+call is not resumed from CPU/RAM state or blindly retried.
 
-Explicit durable subagent/command launchers have their own registry and ownership
-boundary. They are distinct from temporary tool descendants; see
+Jobs a role starts detached (`setsid`, `Start-Process`) leave the provider's
+process group on purpose and are the role's to wait for; see
 [Windows process ownership](windows-process-ownership.md). POSIX process groups
 are not a sandbox against children deliberately creating new sessions. A service
 manager's control group also covers simultaneous loss of the execution owner and
 its guard.
 
-Native tests launch a detached Node owner, let its launcher exit, deliver SIGHUP
-where available, and then allow its task to complete. Separate tests kill the
-execution owner, process guard or budget process and check that temporary
-children/grandchildren exit, known cost survives and unrelated processes remain
-alive. Linux, macOS and Windows CI run these checks.
+A role turn has no time limit by default. An Engineer turn that makes no
+progress (no model stream event and no CPU time in its commands) for 30 minutes
+(`ARGUS_SKILL_RUNNER_STALLED_IDLE_SECONDS`) is reported to the Manager once;
+nothing stops it unless the Manager decides to.

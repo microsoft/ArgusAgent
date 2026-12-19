@@ -1,38 +1,26 @@
-import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import {
-  faBars,
-  faDiagramProject,
-  faEllipsis,
-  faFlask,
-  faListUl,
-  faWindowMaximize,
-} from '@fortawesome/free-solid-svg-icons';
-import type { IconDefinition } from '@fortawesome/fontawesome-svg-core';
+import { FlaskConical, Menu, MessageSquare, Network, Package, type LucideIcon } from 'lucide-react';
 import { useI18n } from '../i18n';
 
-export type MobileTab = 'sessions' | 'mission' | 'activity' | 'workbench' | 'map' | 'preview';
+export type MobileTab = 'sessions' | 'activity' | 'workbench' | 'map' | 'preview';
 
-/** The map is home; conversation and files stay within one tap. */
+/** Conversation first; research tracing and expert tools remain one tap away. */
 export function MobileTabBar({
   active,
   onSelect,
   onOpenSessions,
   sidebarOpen = false,
-  onRead,
-  onOpenSkills,
 }: {
   active: Exclude<MobileTab, 'sessions'>;
   onSelect: (tab: Exclude<MobileTab, 'sessions'>) => void;
   onOpenSessions?: () => void;
   sidebarOpen?: boolean;
-  onRead?: () => void;
-  onOpenSkills?: () => void;
 }) {
   const { t, locale } = useI18n();
-  const tabs: { id: Exclude<MobileTab, 'sessions'>; label: string; icon: IconDefinition }[] = [
-    { id: 'map', label: t('mobile.map'), icon: faDiagramProject },
-    { id: 'activity', label: t('mobile.activity'), icon: faListUl },
-    { id: 'preview', label: t('mobile.preview'), icon: faWindowMaximize },
+  const tabs: { id: Exclude<MobileTab, 'sessions'>; label: string; icon: LucideIcon }[] = [
+    { id: 'activity', label: t('mobile.activity'), icon: MessageSquare },
+    { id: 'preview', label: locale === 'zh-CN' ? '成果与文件' : 'Results & files', icon: Package },
+    { id: 'map', label: t('mobile.map'), icon: Network },
+    { id: 'workbench', label: t('mobile.workbench'), icon: FlaskConical },
   ];
 
   return (
@@ -46,11 +34,10 @@ export function MobileTabBar({
         <button
           type="button"
           onClick={onOpenSessions}
-          aria-label={t('topbar.openSessions')}
-          className="flex min-h-[3.25rem] flex-1 flex-col items-center justify-center gap-0.5 text-ink-faint active:bg-panel-raised"
+          className="flex min-h-[3.5rem] flex-1 flex-col items-center justify-center gap-1 text-ink-faint active:bg-panel-raised"
         >
-          <FontAwesomeIcon icon={faBars} className="h-4 w-4" />
-          <span className="text-[10px] leading-none">{t('mobile.sessions')}</span>
+          <Menu size={20} strokeWidth={1.75} aria-hidden="true" />
+          <span className="text-[11px] leading-none">{t('mobile.sessions')}</span>
         </button>
       ) : null}
       {tabs.map((tab) => {
@@ -61,31 +48,15 @@ export function MobileTabBar({
             type="button"
             onClick={() => onSelect(tab.id)}
             aria-current={selected ? 'page' : undefined}
-            className={`flex min-h-[3.25rem] flex-1 flex-col items-center justify-center gap-0.5 active:bg-panel-raised ${
-              selected ? 'text-blue' : 'text-ink-faint'
+            className={`flex min-h-[3.5rem] flex-1 flex-col items-center justify-center gap-1 active:bg-panel-raised ${
+              selected ? 'font-medium text-ink' : 'text-ink-faint'
             }`}
           >
-            <FontAwesomeIcon icon={tab.icon} className="h-4 w-4" />
-            <span className="text-[10px] leading-none">{tab.label}</span>
+            <tab.icon size={20} strokeWidth={selected ? 2 : 1.75} aria-hidden="true" />
+            <span className="text-[11px] leading-none">{tab.label}</span>
           </button>
         );
       })}
-      <details className="workspace-more mobile-more flex-1" onKeyDown={event => {
-        if (event.key === 'Escape') { event.currentTarget.open = false; event.currentTarget.querySelector('summary')?.focus(); }
-      }}>
-        <summary className="min-h-[3.25rem]" aria-current={active === 'mission' || active === 'workbench' ? 'page' : undefined}>
-          <FontAwesomeIcon icon={faEllipsis} className="h-4 w-4" />
-          <span>{locale === 'zh-CN' ? '更多' : 'More'}</span>
-        </summary>
-        <div className="workspace-more-menu" onClick={event => {
-          if ((event.target as HTMLElement).closest('button')) event.currentTarget.closest('details')?.removeAttribute('open');
-        }}>
-          {onOpenSkills && <button type="button" onClick={onOpenSkills}>{locale === 'zh-CN' ? '技能库' : 'Skill library'}</button>}
-          <button type="button" onClick={() => onSelect('mission')}><FontAwesomeIcon icon={faListUl} />{t('mobile.mission')}</button>
-          {onRead ? <button type="button" onClick={onRead}>{locale === 'zh-CN' ? '任务说明与依据' : 'Task explanation and evidence'}</button> : null}
-          <button type="button" onClick={() => onSelect('workbench')}><FontAwesomeIcon icon={faFlask} />{t('mobile.workbench')}</button>
-        </div>
-      </details>
     </nav>
   );
 }

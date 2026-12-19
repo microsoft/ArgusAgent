@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
-import hashlib
 import json
 import re
 import time
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+import portalocker
+
 ROLE_EVENTS = {
-    "agent.io.start", "agent.io.complete", "usage.recorded", "life.mission.started",
+    "agent.io.start", "agent.io.complete", "life.mission.started",
     "life.mission.completed", "round.review.completed", "round.external_work_review.required",
     "round.external_work_review.completed", "life.plan.generated", "life.planner.waiting",
     "engineer.progress",
@@ -107,13 +108,13 @@ def collect(root):
     now = time.time()
 
     def append(kind, source, payload, observed_time=None):
-        key_text = json.dumps([kind, str(source), payload], sort_keys=True, ensure_ascii=False)
-        key = hashlib.sha256(key_text.encode()).hexdigest()
+        # The observation itself is its identity: seen records it verbatim.
+        key = json.dumps([kind, str(source), payload], sort_keys=True, ensure_ascii=False)
         if key in seen:
             return
         seen.add(key)
         timestamp = now if observed_time is None else observed_time
-        new.append({"id": key, "observed_at": now, "source_time": timestamp,
+        new.append({"id": uuid.uuid4().hex, "observed_at": now, "source_time": timestamp,
                     "period": "benchmark" if timestamp >= start else "historical",
                     "kind": kind, "source": str(source), "data": payload})
 
@@ -133,6 +134,14 @@ def collect(root):
                 payload["target_paths"] = re.findall(r'"(?:path|file_path)"\s*:\s*"([^"\n]+)"', row.get("text", ""))
             append("role_event", session / "events.jsonl", payload, row["ts"])
             events.append(payload)
+    # Each model call's usage lives in the call ledger, not the event log.
+    for row in jsonl(session / "usage.jsonl"):
+        if row.get("completed_at", 0) < start:
+            continue
+        payload = {k: v for k, v in {**row, "type": "usage.recorded", "ts": row["completed_at"]}.items()
+                   if k in EVENT_FIELDS}
+        append("role_event", session / "usage.jsonl", payload, payload["ts"])
+        events.append(payload)
 
     jobs = []
     for path in sorted((workspace / ".argus_subagents").glob("*.json")):
@@ -179,12 +188,10 @@ def collect(root):
         if stamps.get(str(path)) == stamp:
             continue
         stamps[str(path)] = stamp
-        content = path.read_bytes()
-        digest = hashlib.sha256(content).hexdigest()
-        target = artifacts / (digest + path.suffix)
+        target = artifacts / f"{path.stem}-{stat.st_mtime_ns}-{stat.st_size}{path.suffix}"
         if not target.exists():
-            target.write_bytes(content)
-        append("source_revision", path, {"sha256": digest, "snapshot": str(target), "bytes": len(content)}, stat.st_mtime)
+            target.write_bytes(path.read_bytes())
+        append("source_revision", path, {"snapshot": str(target), "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}, stat.st_mtime)
 
     with (root / "observations.jsonl").open("a") as stream:
         for entry in new:
@@ -237,8 +244,8 @@ def main():
     args = parser.parse_args()
     with (args.root / ".collector.lock").open("w") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            portalocker.lock(lock, portalocker.LOCK_EX | portalocker.LOCK_NB)
+        except portalocker.exceptions.LockException:
             return
         while True:
             print(json.dumps(collect(args.root), ensure_ascii=False), flush=True)

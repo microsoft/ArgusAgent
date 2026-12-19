@@ -3,9 +3,34 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { MobileTabBar } from '../components/MobileTabBar';
 import { useVisualViewport } from '../useVisualViewport';
+import { TopBar } from '../components/TopBar';
+import type { Snapshot } from '../api';
+import stoppedSnapshot from './fixtures/conversation-shell-stopped.json';
+
+describe('mobile project header', () => {
+  it('keeps Stop readable, gives the status its own row and leaves commands to the existing desktop navigation', () => {
+    const snapshot = stoppedSnapshot as Snapshot;
+    const html = renderToStaticMarkup(<TopBar snap={{ ...snapshot, daemon: { ...snapshot.daemon, alive: true } }}
+      streamOk onStart={() => {}} onStop={() => {}} onManage={() => {}} busy={false} />);
+    expect(html).toContain('project-header');
+    expect(html).toMatch(/data-stop-work[\s\S]*?<span>Stop<\/span>/);
+    expect(html).not.toContain('hidden sm:inline');
+    expect(html).toMatch(/<div class="hidden sm:block"><details class="session-workdir"/);
+    expect(html).not.toContain('Commands');
+  });
+
+  it('reuses the project header on the map while leaving its existing team run control in place', () => {
+    const snapshot = stoppedSnapshot as Snapshot;
+    const html = renderToStaticMarkup(<TopBar snap={snapshot} showRunControl={false}
+      streamOk onStart={() => {}} onStop={() => {}} onManage={() => {}} busy={false} />);
+    expect(html).toContain(snapshot.session.display_name);
+    expect(html).not.toContain('data-resume-work');
+    expect(html).not.toContain('data-stop-work');
+  });
+});
 
 describe('MobileTabBar', () => {
-  const markup = (active: 'map' | 'mission' | 'activity' | 'workbench' | 'preview' = 'map') =>
+  const markup = (active: 'map' | 'activity' | 'workbench' | 'preview' = 'map') =>
     renderToStaticMarkup(
       <MobileTabBar active={active} onSelect={() => {}} onOpenSessions={() => {}} />,
     );
@@ -13,12 +38,15 @@ describe('MobileTabBar', () => {
   it('offers every destination that is otherwise reachable only on desktop', () => {
     const html = markup();
 
-    for (const label of ['Projects', 'Map', 'Mission', 'Conversation', 'Workbench', 'Files', 'More']) {
+    for (const label of ['Projects', 'Map', 'Conversation', 'Workbench', 'Results &amp; files']) {
       expect(html).toContain(`>${label}<`);
     }
+    expect(html).not.toContain('aria-label="Open projects"');
+    expect(html).not.toContain('>Mission<');
+    expect(html).not.toContain('>More<');
   });
 
-  it.each(['map', 'mission', 'preview'] as const)('marks only the active %s destination for assistive tech', (active) => {
+  it.each(['map', 'workbench', 'preview'] as const)('marks only the active %s destination for assistive tech', (active) => {
     // The tab that is current carries aria-current; exactly one does.
     expect(markup(active).match(/aria-current="page"/g)).toHaveLength(1);
   });
@@ -26,8 +54,8 @@ describe('MobileTabBar', () => {
   it('keeps every target at or above the touch-size minimum', () => {
     const html = markup();
 
-    // 3.25rem = 52px, past Apple's 44pt and Material's 48dp.
-    expect(html.match(/min-h-\[3\.25rem\]/g)).toHaveLength(5);
+    // 3.5rem = 56px, past Apple's 44pt and Material's 48dp.
+    expect(html.match(/min-h-\[3\.5rem\]/g)).toHaveLength(5);
   });
 
   it('respects the safe area and rides above the keyboard', () => {
@@ -45,7 +73,7 @@ describe('MobileTabBar', () => {
     );
 
     expect(html).not.toContain('>Projects<');
-    expect(html.match(/min-h-\[3\.25rem\]/g)).toHaveLength(4);
+    expect(html.match(/min-h-\[3\.5rem\]/g)).toHaveLength(4);
   });
 });
 

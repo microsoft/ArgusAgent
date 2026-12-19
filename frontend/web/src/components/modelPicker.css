@@ -1,0 +1,44 @@
+/* Model chooser: one compact list, Automatic first, one selection, a confirm bar. */
+.model-picker { padding: 0 24px; }
+.model-picker-effort { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: rgb(var(--ink-dim)); }
+.model-picker-by-name { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; color: rgb(var(--ink-dim)); }
+.model-picker-by-name input { flex: 1; min-width: 0; height: 32px; padding: 0 8px; border: 1px solid rgb(var(--line)); border-radius: var(--radius-control); background: rgb(var(--bg)); font-family: 'Geist Mono Variable', ui-monospace, monospace; font-size: 12px; color: rgb(var(--ink)); }
+.model-picker-by-name input:focus { outline: none; border-color: rgb(var(--blue)); }
+.model-picker-link { margin-top: 12px; font-size: 12px; color: rgb(var(--blue)); text-decoration: underline; text-underline-offset: 3px; }
+
+.model-list { margin-top: 12px; border: 1px solid rgb(var(--line)); border-radius: var(--radius-panel); overflow: hidden; }
+.model-row { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 7px 12px; cursor: pointer; transition: background-color 120ms ease; }
+.model-row + .model-row { border-top: 1px solid rgb(var(--line) / .7); }
+.model-row:hover { background: rgb(var(--surface) / .7); }
+.model-row:focus-visible { outline: 2px solid rgb(var(--accent)); outline-offset: -2px; }
+.model-row.is-selected { background: rgb(var(--accent) / .07); }
+.model-row-dot { flex-shrink: 0; width: 14px; height: 14px; border: 1.5px solid rgb(var(--ink-faint)); border-radius: 999px; transition: border-width 120ms ease, border-color 120ms ease; }
+.model-row.is-selected .model-row-dot { border: 4.5px solid rgb(var(--accent)); }
+.model-row-text { display: flex; flex: 1; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; line-height: 18px; }
+.model-row-name { min-width: 0; overflow-wrap: anywhere; font-family: 'Geist Mono Variable', ui-monospace, monospace; font-size: 13px; font-weight: 500; color: rgb(var(--ink)); }
+.model-row-name.is-auto { font-family: inherit; font-size: 14px; }
+.model-row-tag { padding: 0 6px; border-radius: 999px; background: rgb(var(--accent) / .12); font-size: 11px; color: rgb(var(--accent-ink)); }
+.model-row-meta { flex-basis: 100%; font-size: 12px; color: rgb(var(--ink-faint)); overflow-wrap: anywhere; }
+.model-probe { flex-shrink: 0; padding: 3px 10px; border: 1px solid rgb(var(--line)); border-radius: var(--radius-control); font-size: 12px; color: rgb(var(--ink-dim)); transition: border-color 120ms ease, color 120ms ease; }
+.model-probe:hover:not(:disabled) { border-color: rgb(var(--blue) / .6); color: rgb(var(--blue)); }
+.model-probe:disabled { opacity: .6; cursor: default; }
+.model-probe-result { flex-basis: 100%; font-size: 12px; overflow-wrap: anywhere; }
+
+.model-picker-bar { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; gap: 12px; margin: 16px -24px 0; padding: 12px 24px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid rgb(var(--line)); background: rgb(var(--panel-raised)); }
+.model-picker-bar-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; font-size: 12px; line-height: 18px; }
+.model-picker-bar-label { color: rgb(var(--ink-faint)); }
+.model-picker-bar-choice { font-size: 13px; font-weight: 500; color: rgb(var(--ink)); overflow-wrap: anywhere; }
+.model-picker-use { flex-shrink: 0; min-height: 40px; padding: 0 18px; border-radius: var(--radius-control); background: rgb(var(--blue)); font-size: 14px; font-weight: 500; color: rgb(var(--on-accent)); transition: background-color 140ms ease, opacity 140ms ease; }
+.model-picker-use:hover:not(:disabled) { background: rgb(var(--blue-deep)); }
+.model-picker-use:disabled { opacity: .45; cursor: default; }
+.model-picker-use:focus-visible { outline: 2px solid rgb(var(--accent)); outline-offset: 2px; }
+
+@media (max-width: 640px) {
+  .model-picker { padding: 0 16px; }
+  .model-picker-bar { margin: 16px -16px 0; padding-left: 16px; padding-right: 16px; }
+  .model-picker-use { min-height: 44px; }
+  .model-probe { min-height: 36px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .model-row, .model-row-dot, .model-probe, .model-picker-use { transition: none; }
+}

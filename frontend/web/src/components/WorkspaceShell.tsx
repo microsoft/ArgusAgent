@@ -8,7 +8,7 @@ export const WorkspaceShell = forwardRef<HTMLDivElement, HTMLAttributes<HTMLDivE
 );
 
 export function WorkspaceHeader({ className = '', ...props }: HTMLAttributes<HTMLElement>) {
-  return <header className={`chrome-seam-surface glass-panel glass-panel--raised flex h-12 min-w-0 shrink-0 items-center gap-2 border-b px-3 sm:gap-3 sm:px-4 ${className}`} {...props} />;
+  return <header className={`workspace-header chrome-seam-surface flex h-14 min-w-0 shrink-0 items-center gap-2 px-3 sm:gap-3 sm:px-5 ${className}`} {...props} />;
 }
 
 interface SidePanelProps extends HTMLAttributes<HTMLElement> {
@@ -16,14 +16,16 @@ interface SidePanelProps extends HTMLAttributes<HTMLElement> {
   collapsed?: boolean;
 }
 
-export function WorkspaceSidePanel({ mobileOpen = false, collapsed = false, className = '', ...props }: SidePanelProps) {
+export const WorkspaceSidePanel = forwardRef<HTMLDivElement, SidePanelProps>(function WorkspaceSidePanel({ mobileOpen = false, collapsed = false, className = '', ...props }, ref) {
   const slim = collapsed && !mobileOpen;
   return (
-    <aside
+    <div
+      ref={ref}
+      role="complementary"
       data-state={slim ? 'collapsed' : 'expanded'}
       data-resizable-panel="left"
-      className={`glass-panel glass-panel--side fixed inset-y-0 left-0 z-50 flex h-full shrink-0 flex-col border-r transition-[width,transform,visibility] duration-panel ease-panel lg:visible lg:static lg:z-auto lg:translate-x-0 ${slim ? 'w-14' : 'w-64 lg:w-[var(--sidebar-width,256px)]'} ${mobileOpen ? 'visible translate-x-0' : 'invisible -translate-x-full'} ${className}`}
+      className={`glass-panel glass-panel--side fixed inset-y-0 left-0 z-50 flex h-full shrink-0 flex-col border-r transition-[width,transform] duration-panel ease-panel lg:visible lg:static lg:z-auto lg:translate-x-0 ${slim ? 'w-14' : 'w-[min(85vw,320px)] lg:w-[var(--sidebar-width,256px)]'} ${mobileOpen ? 'visible translate-x-0' : 'invisible -translate-x-full'} ${className}`}
       {...props}
     />
   );
-}
+});

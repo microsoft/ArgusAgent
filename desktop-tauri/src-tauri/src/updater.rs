@@ -189,7 +189,7 @@ impl UpdateManager {
                 None,
                 None,
                 None,
-                Some("当前为预览／开发构建，已禁用发布更新；不会下载或安装正式版本。".to_owned()),
+                Some("此构建已禁用发布更新；不会下载或安装其他版本。".to_owned()),
                 manual,
             );
             if manual {
@@ -531,8 +531,8 @@ impl UpdateManager {
             async {
                 #[cfg(windows)]
                 {
-                    // The supervisor already authenticates ownership. Never ask
-                    // NSIS to kill arbitrary processes with the same filename.
+                    // Stop the Argus this desktop started. Never ask NSIS to
+                    // kill arbitrary processes with the same filename.
                     let supervisor = Arc::clone(&crate::state(&self.inner.app).supervisor);
                     supervisor.stop().await;
                 }

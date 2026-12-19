@@ -14,12 +14,11 @@ interface Options {
   snapshotError: unknown;
   queryClient: QueryClient;
   receipts: DeliveryReceipt[];
-  completionId: string;
   selectProject: (sid: string) => void;
   openDelivery: (receipt: DeliveryReceipt, path?: string | null) => void;
   focusPath: (path: string) => void;
   noPath: () => void;
-  notify: (tone: NoticeTone, text: string) => void;
+  notify: (tone: NoticeTone, text: string, details?: unknown) => void;
 }
 interface Intent {
   payload: DesktopDeliveryNotification;
@@ -38,8 +37,7 @@ function legacyTarget(payload: DesktopDeliveryNotification, current: Options): s
       && known.title === payload.title && known.summary === payload.summary
       && (!payload.path || deliveryFiles(receipt).some(file => file.path === payload.path));
   });
-  const completion = Boolean(current.completionId && current.completionId === payload.deliveryId);
-  return matches.length + Number(completion) === 1 ? current.loadedSid : null;
+  return matches.length === 1 ? current.loadedSid : null;
 }
 
 /** Native activation restores the window; this hook owns only session/file
@@ -56,7 +54,7 @@ export function useDesktopDeliveryNavigation(options: Options): () => void {
   const fail = useCallback((intent: Intent, error: unknown) => {
     if (pending.current !== intent) return;
     cancel();
-    latest.current.notify('error', `Cannot open notification: ${errorText(error)}. No other session was used.`);
+    latest.current.notify('error', errorText(error, undefined, 'notification_failed'), error);
   }, [cancel]);
 
   useEffect(() => {
@@ -68,7 +66,7 @@ export function useDesktopDeliveryNavigation(options: Options): () => void {
         return;
       }
       if (!isDesktopSessionId(target)) {
-        latest.current.notify('error', 'Cannot open notification: invalid session identity.');
+        latest.current.notify('error', errorText(null, undefined, 'notification_failed'));
         return;
       }
       const intent: Intent = { payload, target: null, phase: 'resolving', controller: new AbortController() };
@@ -102,7 +100,6 @@ export function useDesktopDeliveryNavigation(options: Options): () => void {
     if (!path) {
       pending.current = null;
       current.noPath();
-      current.notify('info', 'Notification session opened. This notification does not identify a file.');
       return;
     }
     // Check the exact target file before using the existing preview. In
@@ -110,7 +107,7 @@ export function useDesktopDeliveryNavigation(options: Options): () => void {
     void api.artifact(intent.target, path, intent.controller.signal).then(artifact => {
       const now = latest.current;
       if (pending.current !== intent || now.sidRef.current !== intent.target || now.loadedSid !== intent.target) return;
-      if (!artifact.exists || artifact.path !== path) throw new Error('the target file is unavailable');
+      if (artifact.path !== path) throw new Error('the target file is unavailable');
       pending.current = null;
       const receipt = now.receipts.find(row => row.delivery_id === intent.payload.deliveryId
         && deliveryFiles(row).some(file => file.path === path));

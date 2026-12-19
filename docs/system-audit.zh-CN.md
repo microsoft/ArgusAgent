@@ -1,5 +1,7 @@
 # 系统审计：六条抱怨，逐条实测
 
+> **历史快照：**数字和路径是撰写时实测的，文中点名的若干文件已不存在。见 [ROADMAP.zh-CN.md](ROADMAP.zh-CN.md)。
+
 关于这个运行时提出了六个问题。这份文档**拿代码去核对每一条**，而不是凭印象。下面每个数字
 都是在撰写时对代码树实测得到的，并给出了可以自行复算的命令。
 
@@ -153,8 +155,8 @@ for d in sorted(pathlib.Path('argus/verticals').iterdir()):
 
 | 关注点 | 实现 |
 | --- | --- |
-| 账本 | `core/evidence_ledger.py`、`verticals/quant/search_ledger.py`、`verticals/research/literature_ledger.py` |
-| 锁 / 租约 | `core/daemon_lock.py`、`core/file_lock.py`、`core/workspace_lease.py`、`tools/gpu_lease.py` |
+| 账本 | `verticals/quant/search_ledger.py`、`verticals/research/literature_ledger.py` |
+| 锁 / 租约 | `core/daemon_lock.py`、`core/file_lock.py`、`core/workspace_lease.py` |
 | 状态持久化 | `core/pipeline_state.py`、`core/knob_store.py`、`daemon/state.py`、`life/memory.py`、`webapi/project_state.py` |
 
 **体积。** 31 个文件超过 1,000 行，6 个超过 2,000 行。最大的是

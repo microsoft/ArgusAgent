@@ -1,241 +1,197 @@
-import type { DispatchObserver } from './map/submission';
+import { ExperimentRuns } from './components/ExperimentRuns';
+import { retryImport } from './lib/retryImport';
+import { useQuery } from '@tanstack/react-query';
+import { ApiError } from '../../core/src/http';
+import type { MapSendOptions } from './map/submission';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { artifactRefreshEventKey, snapshotRefreshEventKey, useProjects, useProjectCosts, useSnapshot, useEventStream, useProjectActions, useArtifacts, useJournal, useGitDiff } from './hooks';
+import { useProjects, useSnapshot, useProjectActions, useArtifacts, useWorkspaceTree } from './hooks';
 import { useConversationHistory } from './useConversationHistory';
-import { api, isConnectionError, newRequestId, type EventMsg, type MessageRouteOverride, type SkillLibraryItem, type SkillScope, type WikiLibraryItem, PairingRequiredError } from './api';
-import { SkillLibrary } from './components/SkillLibrary';
-import { WikiLibrary } from './components/WikiLibrary';
-import { LearningStatus } from './components/LearningStatus';
+import { api, holdsToken, isConnectionError, newRequestId, signOut, type AttachmentUploadOptions, type UploadedAttachment, type EventMsg, type MessageRouteOverride, PairingRequiredError } from './api';
+import { LearningLibrary, type LearningScope } from './components/LearningLibrary';
+import { ComposerRuntime } from './components/ComposerRuntime';
 import { TopBar } from './components/TopBar';
-import { WorkspaceShell } from './components/WorkspaceShell';
-import ResearchBrief from './research-brief';
-import { EventStream, latestConversationDelivery } from './components/EventStream';
+import { ReplyChoiceContext } from './components/ReplyOptions';
+import { WorkspaceHeader, WorkspaceShell } from './components/WorkspaceShell';
+import { EventStream, latestConversationDelivery, SessionIdContext, WorkspaceRootsContext } from './components/EventStream';
 import { ChatBox } from './components/ChatBox';
-import { appendPhaseStep, closePhaseTrail, type PhaseStep, trailToTurnSteps, turnStepsFrom } from '../../core/src/phaseTrail';
-import { CommandPalette, commandPaletteRows, type PaletteItem } from './components/CommandPalette';
+import { promptHistory, type PromptSources } from './lib/promptCompletion';
+import { CommandPalette, type PaletteItem } from './components/CommandPalette';
 import { KeybindingHelp } from './components/KeybindingHelp';
-import { DoctorModal, ConfigModal, IdentityModal, TranscriptModal } from './components/InfoModals';
-import { PendingBanner } from './components/PendingBanner';
-import { PendingReplyDialog } from './components/PendingReplyDialog';
-import { GuardianBanner } from './components/GuardianBanner';
+import { ConfigModal } from './components/InfoModals';
 import { rankProjects } from '../../core/src/projects';
 import { ArtifactModal } from './components/ArtifactModal';
-import { QuestionFoundation } from './research-brief/QuestionFoundation';
-import { ProgressQuestionsProvider, ProgressQuestionHistoryButton } from './research-brief/ProgressQuestions';
-import { readerPreview } from './map/copyMode';
 import {
-  missionIsComplete,
   ResearchCanvas,
-  selectCompletionArtifact,
+  FILES_PATH,
 } from './components/ResearchCanvas';
-import { ActionNotice, type NoticeTone, type UiNotice } from './components/ActionNotice';
+import { ActionNotice, type NoticeAction, type NoticeTone, type UiNotice } from './components/ActionNotice';
 import { DaemonManageModal } from './components/DaemonManageModal';
 import { Sidebar } from './components/Sidebar';
 import { ProjectInspectorModal } from './components/ProjectInspectorModal';
 import { TaskDetailModal } from './components/TaskDetailModal';
 import { currentWorkStatus } from './lib/workStatus';
 import { SplitHandle } from './components/SplitHandle';
-import { Modal, ModalHeader } from './components/Modal';
-import { MissionControl } from './components/MissionControl';
-import { OperationsModal } from './components/OperationsModal';
-import { VerticalStore } from './components/VerticalStore';
+import { Modal } from './components/Modal';
 import { Landing } from './components/Landing';
+import { chiefRequest, dailyText, everyText, restText, shownName, type Need } from './lib/daily';
+import { ChiefNeeds } from './components/ChiefNeeds';
 import { MobileTabBar } from './components/MobileTabBar';
 import { useVisualViewport } from './useVisualViewport';
-import { activeGuardianAlert } from './lib/guardian';
-import { projectMissionView } from '../../core/src/missionView';
 import { useQueryClient } from '@tanstack/react-query';
-import { dispatchWebCommand, type WebCommandHandlers } from './lib/webCommands';
-import { buildWebCommandHandlers } from './lib/commandHandlers';
-import { finishManagerMessage } from './lib/messageResult';
-import { COMMANDS, parseCommand } from '../../core/src/commands';
-import { type EventViewFilter } from '../../core/src/events';
-import { eventViewReducer, initialEventViewState } from './lib/eventView';
+import { EDITIONS_CAPABILITY, ROUTE_CAPABILITY, SETTINGS_CAPABILITY, useCapability } from './lib/capabilities';
 import {
-  mergeOptimisticManagerDelta,
-  mergeOptimisticManagerSteps,
+  mergeConversationEvents,
+  mergeManagerReply,
   optimisticOperatorEvent,
-  settleOptimisticManagerTurn,
 } from './lib/conversationEvents';
-import { mergeProjectCosts } from './lib/projectCosts';
-import { errorText, managerStreamFailureMessage } from './lib/format';
+import { errorText, shortcut } from './lib/format';
 import { useCreateDaemonSession } from './useCreateDaemonSession';
-import { useProjectDaemonActions } from './useProjectDaemonActions';
 import { useGlobalKeyboardShortcuts } from './useGlobalKeyboardShortcuts';
 import { usePendingReplySession } from './usePendingReplySession';
+import { questionRole } from '../../core/src/decisions';
 import { useProjectSelection, type ProjectHistoryMode } from './useProjectSelection';
 import { useSessionComposer, type DraftSnapshot } from './useSessionComposer';
+import { ArtifactEditor, HistorySearch, ProjectTrash } from './components/ExperiencePanels';
+import type { SearchResult } from './api';
 import { useDesktopDeliveryNavigation } from './useDesktopDeliveryNavigation';
 import { useWorkbenchLayout } from './useWorkbenchLayout';
 import { PREVIEW_DEFAULT_WIDTH, PREVIEW_MAX_WIDTH } from './lib/previewLayout';
-import { useI18n } from './i18n';
+import { translate, useI18n } from './i18n';
 import { ConnectionProblemBanner } from './components/ConnectionProblemBanner';
+import { addComposerFiles, MESSAGE_TEXT_MAX_CHARS } from './lib/attachments';
+import './components/customerExperience.css';
 import { useDeliveryCenter } from './useDeliveryCenter';
-import { deliveryFiles, defaultDeliverySelection, selectActiveDelivery, hasPendingDeliveryDependents } from './components/deliveryPresentation';
-import type { ArtifactInfo, DeliveryReceipt, MissionView } from '../../core/src/types';
+import { deliveryFiles, defaultDeliverySelection } from './components/deliveryPresentation';
+import { projectAttention } from './lib/attention';
+import { useAttentionSignals } from './useAttentionSignals';
+import { useBrowserNotifications } from './useBrowserNotifications';
+import { DraftUploadContext, DraftUploads, type DraftUploadView } from './lib/draftUploads';
+import type { DeliveryReceipt } from '../../core/src/types';
 import {
-  completionNotificationPayload,
   installDesktopExternalLinkBridge,
-  notifyDesktopCompletion,
   subscribeDesktopNewChat,
 } from './lib/desktopBridge';
 
-type Overlay = 'none' | 'palette' | 'help' | 'doctor' | 'config' | 'identity' | 'transcript' | 'inspector' | 'operations' | 'reading' | 'skills' | 'wiki' | 'verticals';
+type Overlay = 'none' | 'palette' | 'help' | 'config' | 'inspector' | 'learning';
 interface ActiveMessageRequest {
   id: number;
-  serverRequestId: string;
   sid: string;
   controller: AbortController;
   recovered?: boolean;
-}
-interface CompletionContext {
-  sid: string;
-  completionId: string;
-  view: MissionView | null;
-  artifacts: ArtifactInfo[];
+  uploading?: boolean;
+
 }
 let noticeSequence = 0;
 
 const ResearchWorkbenchPanel = lazy(async () => {
-  const module = await import('./research-workbench/ResearchWorkbenchPanel');
+  const module = await retryImport(() => import('./research-workbench/ResearchWorkbenchPanel'));
   return { default: module.ResearchWorkbenchPanel };
 });
 const MapPanel = lazy(async () => {
-  const module = await import('./map/MapPanel');
+  const module = await retryImport(() => import('./map/MapPanel'));
   return { default: module.MapPanel };
 });
 
-/** Trailing-edge throttle for hot props. Streamed events arrive many times a
- * second while agents work; the memoized map only needs a beat-level view. */
-function useThrottledValue<T>(value: T, ms: number): T {
-  const [current, setCurrent] = useState(value);
-  const latest = useRef(value);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const stamp = useRef(0);
-  latest.current = value;
-  useEffect(() => {
-    if (value === current) return;
-    const due = stamp.current + ms - Date.now();
-    if (due <= 0) {
-      stamp.current = Date.now();
-      setCurrent(value);
-      return;
-    }
-    if (timer.current) return;
-    timer.current = setTimeout(() => {
-      timer.current = null;
-      stamp.current = Date.now();
-      setCurrent(latest.current);
-    }, due);
-  }, [value, current, ms]);
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current);
-  }, []);
-  return current;
-}
-
 export default function App() {
+  const notifications = useBrowserNotifications();
   const { locale, t } = useI18n();
   // The pairing error carries a fixed English message; show the localized copy instead.
   const landingErrorText = (error: unknown): string =>
-    error instanceof PairingRequiredError ? t('connection.pairingDetail') : errorText(error);
+    error instanceof PairingRequiredError ? t(holdsToken() ? 'connection.invalidLink' : 'connection.pairingDetail') : errorText(error);
   const queryClient = useQueryClient();
   const projectsQ = useProjects();
-  const projectCostsQ = useProjectCosts();
-  const projects = useMemo(
-    () => rankProjects(mergeProjectCosts(
-      projectsQ.data?.projects ?? [],
-      projectCostsQ.data?.projects ?? [],
-    )),
-    [projectCostsQ.data?.projects, projectsQ.data?.projects],
-  );
+  const projects = useMemo(() => rankProjects(projectsQ.data?.projects ?? []), [projectsQ.data?.projects]);
   const localCwd = projectsQ.data?.local_cwd ?? '';
-  const connectionError = [projectsQ.error, projectCostsQ.error]
+  const connectionError = [projectsQ.error]
     .find((error) => isConnectionError(error));
 
   const [overlay, setOverlay] = useState<Overlay>('none');
-  const [skillSelection, setSkillSelection] = useState<SkillLibraryItem | null>(null);
-  const [skillScope, setSkillScope] = useState<SkillScope | 'recent'>('recent');
-  const openSkillLibrary = useCallback((item?: SkillLibraryItem, scope: SkillScope | 'recent' = 'recent') => {
-    setSkillSelection(item ?? null);
-    setSkillScope(scope);
-    setOverlay('skills');
-  }, []);
-  const [wikiSelection, setWikiSelection] = useState<WikiLibraryItem | null>(null);
-  const openWiki = useCallback((page?: WikiLibraryItem) => {
-    setWikiSelection(page ?? null);
-    setOverlay('wiki');
+  const openSettings = useCapability(SETTINGS_CAPABILITY) ? () => setOverlay('config') : undefined;
+  const [learningScope, setLearningScope] = useState<LearningScope>('feed');
+  const openLearningLibrary = useCallback((scope: LearningScope) => {
+    setLearningScope(scope);
+    setOverlay('learning');
   }, []);
   const {
     cycleTheme,
     kiosk,
-    leftPanelOpen,
     leftWidth,
+    mapImmersive,
     mobileView,
     openPreview: expandPreview,
     resizeSidebar,
-    rightPanelOpen,
+    rightPanelVisible,
     rightWidth,
-    setKiosk,
-    setLeftPanelOpen,
     setLeftWidth,
+    setMapFull,
     setMobileView,
     setRightPanelOpen,
     setRightWidth,
-    setShowReasoning,
     setSidebarOpen,
     setWorkspaceView,
     shellRef,
-    showReasoning,
     sidebarOpen,
+    sidebarShown,
     themeMode,
+    toggleSidebar,
     workspaceView,
   } = useWorkbenchLayout();
-  const [standardWorkspaceView, setStandardWorkspaceView] = useState<'mission' | 'activity'>(
-    () => workspaceView === 'mission' ? 'mission' : 'activity',
-  );
   const [workbenchOpened, setWorkbenchOpened] = useState(workspaceView === 'workbench');
+  const [runtimeRequest, setRuntimeRequest] = useState(0);
+  const openRuntimeControls = useCallback(() => {
+    setOverlay('none');
+    setMobileView('activity');
+    setWorkspaceView('workbench');
+    setRuntimeRequest(value => value + 1);
+  }, [setMobileView, setWorkspaceView]);
   useEffect(() => {
     if (workspaceView === 'workbench') {
       setWorkbenchOpened(true);
-      return;
     }
-    if (workspaceView === 'map') return;
-    setStandardWorkspaceView(workspaceView);
   }, [workspaceView]);
   // Share the visible-height decision with the reading card and composer.
   const compactViewport = useVisualViewport();
   const [composerFocus, setComposerFocus] = useState(0);
-  const [slashSelection, setSlashSelection] = useState(0);
+  const focusComposer = useCallback(() => {
+    setWorkspaceView('activity'); setMobileView('activity');
+    setComposerFocus(value => value + 1);
+  }, [setWorkspaceView, setMobileView]);
+  const [completionSelection, setCompletionSelection] = useState(0);
+  // The project whose composer caret is in an @ word, so its workspace listing is wanted.
+  const [treeSid, setTreeSid] = useState<string | null>(null);
   const [routeOverride, setRouteOverride] = useState<MessageRouteOverride>('auto');
+  // Without the choice a message goes as Auto: the server decides whether to answer or hand it on.
+  const setRoute = useCapability(ROUTE_CAPABILITY) ? setRouteOverride : undefined;
+  const editions = useCapability(EDITIONS_CAPABILITY);
   const [chatPending, setChatPending] = useState(false);
+  const [waitingForUploads, setWaitingForUploads] = useState(false);
   const [localConversationEvents, setLocalConversationEvents] = useState<EventMsg[]>([]);
   const localConversationSid = useRef<string | null>(null);
-  const [managerSteps, setManagerSteps] = useState<PhaseStep[]>([]);
   const [artifactPath, setArtifactPath] = useState<string | null>(null);
+  const [editor, setEditor] = useState<{ path: string; version?: number } | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [searchTarget, setSearchTarget] = useState<SearchResult | null>(null);
+  // The start page's message, shown as sent from the moment it is: its project is made (no `sid`
+  // yet), then it goes from that project's draft (`requestId`) and is `sending` until that ends.
+  const [initialSend, setInitialSend] = useState<{ sid: string | null; text: string; files: File[]; requestId?: string; sending?: boolean } | null>(null);
+  const creating = Boolean(initialSend && !initialSend.sid);
   const [previewPathRequest, setPreviewPathRequest] = useState({ path: '', token: 0 });
   const [taskItemId, setTaskItemId] = useState<string | null>(null);
   const [daemonManageOpen, setDaemonManageOpen] = useState(false);
   const [manageTargetSid, setManageTargetSid] = useState<string | null>(null);
-  const [resumingSid, setResumingSid] = useState<string | null>(null);
-  const messageSubmitLockRef = useRef(false);
   const messageRequestRef = useRef<ActiveMessageRequest | null>(null);
   const messageEpochRef = useRef(0);
-  const observedCompletionRef = useRef<{ sid: string; id: string | null }>();
-  const completionContextRef = useRef<CompletionContext>({
-    sid: '',
-    completionId: '',
-    view: null,
-    artifacts: [],
-  });
   const cancelDeliveryNavigationRef = useRef<() => void>(() => undefined);
   const [notice, setNotice] = useState<UiNotice | null>(null);
-  const [eventView, dispatchEventView] = useReducer(eventViewReducer, initialEventViewState);
-  const [eventFilter, setEventFilter] = useState<EventViewFilter>('all');
-  const [eventQuery, setEventQuery] = useState('');
   const dismissNotice = useCallback(() => setNotice(null), []);
-  const notify = useCallback((tone: NoticeTone, message: string) => {
-    setNotice({ id: ++noticeSequence, tone, message });
+  const dismissUnconfirmedNotice = useCallback(() => setNotice(current =>
+    current?.message === translate('error.message_failed', {}, 'en')
+      || current?.message === translate('error.message_failed', {}, 'zh-CN') ? null : current), []);
+  const notify = useCallback((tone: NoticeTone, message: string, details?: unknown, action?: NoticeAction) => {
+    const id = ++noticeSequence;
+    setNotice({ id, tone, message, details, action });
+    return id;
   }, []);
 
   const cancelActiveMessage = useCallback(() => {
@@ -244,24 +200,11 @@ export default function App() {
     messageRequestRef.current?.controller.abort();
     messageRequestRef.current = null;
     setChatPending(false);
-    setManagerSteps([]);
+    setWaitingForUploads(false);
+
     return cancelled;
   }, []);
 
-  const stopWaiting = useCallback(() => {
-    const request = messageRequestRef.current;
-    if (!request || !cancelActiveMessage()) return;
-    const epoch = messageEpochRef.current;
-    notify('info', t('chat.stoppingReply'));
-    // This POST has its own lifetime: aborting the SSE connection must not
-    // abort the cancellation that tells the server to release the Manager.
-    void api.cancelMessage(request.sid, request.serverRequestId).then((receipt) => {
-      if (messageEpochRef.current !== epoch) return;
-      notify('info', t(receipt.requested ? 'chat.stopReplyRequested' : 'chat.replyAlreadyFinished'));
-    }).catch((error: unknown) => {
-      if (messageEpochRef.current === epoch) notify('error', t('chat.stopReplyFailed', { error: errorText(error) }));
-    });
-  }, [cancelActiveMessage, notify, t]);
   const {
     activeSid,
     clearProjectSelection: clearSelectedProject,
@@ -277,20 +220,65 @@ export default function App() {
       : t('project.missingCreate', { requested: requested ?? '' }),
     projects,
     projectsError: projectsQ.isError,
-    projectsReady: projectsQ.isSuccess,
+    projectsReady: projectsQ.isFetchedAfterMount,
     queryClient,
     setArtifactPath,
     setSidebarOpen,
     setTaskItemId,
   });
   const {
-    draft: { text: composerDraft, attachments: composerAttachments },
-    rewriting, setText: setComposerDraft, setAttachments: setComposerAttachments,
-    capture: captureDraft, consume: consumeDraft, restore: restoreDraft,
+    draft: { text: composerDraft, requestId: composerRequestId, attachments: composerAttachments, missingAttachments = [], uploaded: composerUploaded = [] },
+    storageError: draftStorageError, seed: seedDraft, dismissMissingAttachments,
+    rewriting, undoRewrite, setText: setComposerDraft, setAttachments: setComposerAttachments,
+    capture: captureDraft, consume: consumeDraft,
     beginRewrite, finishRewrite, drop: dropSessionDraft,
+    rememberUploaded, removeUploaded,
   } = useSessionComposer(selectedSid);
+  useEffect(dismissUnconfirmedNotice, [composerRequestId, selectedSid, dismissUnconfirmedNotice]);
+  // Chosen files upload at once, one after another; sending waits only for
+  // what is still on its way. Removing a file cancels or deletes it.
+  const draftUploadCallbacks = useRef({ rememberUploaded, captureDraft });
+  draftUploadCallbacks.current = { rememberUploaded, captureDraft };
+  const draftUploads = useMemo(() => new DraftUploads(
+    (sid, files, signal, options) => api.uploadAttachments(sid, files, signal, options),
+    (sid, attachmentId) => api.discardAttachment(sid, attachmentId),
+    (sid, file, attachment) => {
+      const draft = draftUploadCallbacks.current.captureDraft(sid);
+      if (draft) draftUploadCallbacks.current.rememberUploaded(draft, file, attachment);
+    },
+  ), []);
+  const [uploadsVersion, redrawUploads] = useReducer((value: number) => value + 1, 0);
+  useEffect(() => draftUploads.subscribe(redrawUploads), [draftUploads]);
+  const completedUploads = useMemo(() => new Map(composerUploaded
+    .flatMap(item => item.file ? [[item.file, item.attachment] as const] : [])), [composerUploaded]);
+  const changeComposerAttachments = useCallback((next: File[]) => {
+    if (!selectedSid) return;
+    const removed = composerAttachments.filter(file => !next.includes(file));
+    setComposerAttachments(next);
+    for (const file of removed) {
+      const arrived = completedUploads.get(file);
+      if (!draftUploads.status(file) && arrived) void api.discardAttachment(selectedSid, arrived.attachment_id).catch(() => undefined);
+      draftUploads.cancel(file);
+    }
+    draftUploads.ensure(selectedSid, next, completedUploads);
+  }, [completedUploads, composerAttachments, draftUploads, selectedSid, setComposerAttachments]);
+  const attachmentLimits = useQuery({ queryKey: ['attachment-limits', activeSid], queryFn: ({ signal }) => api.attachmentLimits(activeSid!, signal), enabled: !!activeSid });
+  const draftUploadView = useMemo<DraftUploadView>(() => ({
+    status: file => draftUploads.status(file),
+    retry: file => draftUploads.retry(file),
+    limits: attachmentLimits.data,
+    ready: composerUploaded.filter(item => !item.file).map(item => item.attachment),
+    removeReady: (attachmentId) => {
+      removeUploaded(attachmentId);
+      if (selectedSid) void api.discardAttachment(selectedSid, attachmentId).catch(() => undefined);
+    },
+    busy: draftUploads.busy(composerAttachments),
+    // uploadsVersion: the store changed, so statuses and the busy count did too.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [composerAttachments, composerUploaded, draftUploads, removeUploaded, selectedSid, uploadsVersion, attachmentLimits.data]);
   const selectProject = useCallback((id: string, mode?: ProjectHistoryMode) => {
     cancelDeliveryNavigationRef.current();
+    setComposerFocus(0);
     selectProjectBase(id, mode);
   }, [selectProjectBase]);
   const clearProjectSelection = useCallback((mode?: ProjectHistoryMode) => {
@@ -315,10 +303,8 @@ export default function App() {
    * Let the Manager restate a short draft before it is sent.
    *
    * The rewrite replaces the composer draft — the operator always reads and
-   * edits it before anything is dispatched. The Manager may propose metrics or
-   * constraints the operator never mentioned, but only as questions surfaced
-   * here — never silently inside the rewritten text. A failed rewrite leaves
-   * the original untouched.
+   * edits it before anything is dispatched, and can put the original back until
+   * they edit it. A failed rewrite leaves the original untouched.
    */
   const rewriteDraft = useCallback((draft: string) => {
     const body = (draft || '').trim();
@@ -326,83 +312,69 @@ export default function App() {
     if (!body || !sid) return;
     const operation = beginRewrite(sid);
     if (!operation) return;
+    const failed = (reason: unknown, code?: string) => {
+      if (!finishRewrite(operation) || sidRef.current !== sid) return;
+      notify('error', errorText(reason, locale, code || 'rewrite_failed'), reason);
+    };
     void api.rewritePrompt(sid, body).then(
       (result) => {
-        if (result.error || !result.rewritten.trim()) {
-          if (finishRewrite(operation) && sidRef.current === sid) {
-            notify('error', `Rewrite failed: ${result.error || 'empty rewrite'} — your prompt is unchanged`);
-          }
-          return;
-        }
-        if (!finishRewrite(operation, result.rewritten) || sidRef.current !== sid) return;
-        setComposerFocus((x) => x + 1);
-        const open = result.questions.length
-          ? ` Manager asks: ${result.questions.join(' · ')}`
-          : '';
-        notify('success', `Prompt rewritten — review it, then send.${open}`);
+        if (result.error || !result.rewritten.trim()) return failed(result.error, result.error_code);
+        if (finishRewrite(operation, result.rewritten) && sidRef.current === sid) setComposerFocus((x) => x + 1);
       },
-      (error) => {
-        if (finishRewrite(operation) && sidRef.current === sid) {
-          notify('error', `Rewrite failed: ${errorText(error)} — your prompt is unchanged`);
-        }
-      },
+      (error) => failed(error),
     );
-  }, [beginRewrite, finishRewrite, notify, sidRef]);
+  }, [beginRewrite, finishRewrite, notify, sidRef, locale]);
 
-
-  const { createDaemon, creatingDaemon } = useCreateDaemonSession({
+  const { createDaemon, createError, clearCreateError } = useCreateDaemonSession({
     localCwd,
-    notify,
     onFocusComposer: () => setComposerFocus((value) => value + 1),
     queryClient,
     refetchProjects: projectsQ.refetch,
     selectProject,
-    translate: t,
   });
-  // A new session starts as an idle conversation in the default workspace;
-  // the first message names what it is for, so there is nothing to ask up front.
-  const startNewSession = useCallback(() => { void createDaemon('', '', ''); }, [createDaemon]);
+  // "+ New" opens the start page, whose first message makes the project: none is made empty.
+  const [starting, setStarting] = useState(false);
+  const startNewSession = useCallback(() => {
+    setWorkspaceView('activity');
+    setMobileView('activity');
+    setStarting(true);
+    clearProjectSelection('push');
+    setComposerFocus(value => value + 1);
+  }, [clearProjectSelection, setWorkspaceView, setMobileView]);
+  useEffect(() => { if (activeSid) setStarting(false); }, [activeSid]);
   const startNewSessionRef = useRef(startNewSession);
   startNewSessionRef.current = startNewSession;
   useEffect(() => subscribeDesktopNewChat(() => startNewSessionRef.current()), []);
 
-
   const snapQ = useSnapshot(activeSid);
-  const manageSnapQ = useSnapshot(manageTargetSid);
+  const manageSnapQ = useSnapshot(projects.some(project => project.id === manageTargetSid) ? manageTargetSid : null);
   const snap = snapQ.data;
+  const showProject = Boolean(snap || selectedSid && projects.length > 0 && !projectsQ.isLoading || initialSend);
   const loadedSid = snap?.session.id === activeSid ? activeSid : null;
-  const continuous = snap?.continuous;
+  useEffect(() => {
+    setEditor(null);
+  }, [activeSid]);
   const artifactsQ = useArtifacts(loadedSid, true);
-  const gitDiffQ = useGitDiff(loadedSid, standardWorkspaceView === 'mission');
-  const { events, connected } = useEventStream(loadedSid, eventView.reconnectKey);
-  const artifactRefreshKey = useMemo(() => artifactRefreshEventKey(events), [events]);
-  const snapshotRefreshKey = useMemo(() => snapshotRefreshEventKey(events), [events]);
-  useEffect(() => {
-    if (!loadedSid || !artifactRefreshKey) return;
-    // One tool turn can write several files back-to-back. Coalesce those
-    // events into one artifact read instead of making JSON/list reconciliation
-    // compete with typing and WebView painting.
-    const timer = window.setTimeout(() => {
-      void queryClient.invalidateQueries({
-        queryKey: ['artifacts', loadedSid],
-        exact: true,
-      });
-    }, 180);
-    return () => window.clearTimeout(timer);
-  }, [artifactRefreshKey, loadedSid, queryClient]);
-  useEffect(() => {
-    if (!loadedSid || !snapshotRefreshKey) return;
-    const timer = window.setTimeout(() => {
-      void queryClient.invalidateQueries({
-        queryKey: ['snapshot', loadedSid],
-        exact: true,
-      });
-    }, 80);
-    return () => window.clearTimeout(timer);
-  }, [loadedSid, queryClient, snapshotRefreshKey]);
-  const guardianAlert = useMemo(() => activeGuardianAlert(events), [events]);
-  const { query: transcriptQ, events: activityEvents, status: historyStatus } = useConversationHistory(
-    loadedSid, standardWorkspaceView === 'activity', events, localConversationEvents, localConversationSid.current,
+  const { query: transcriptQ, events: activityEvents, connected, status: historyStatus, pagination: conversationPagination } = useConversationHistory(
+    activeSid, true, localConversationEvents, localConversationSid.current,
+  );
+  // On the page it makes, the first message and its reply under way, as the conversation will show
+  // them, until it does.
+  const firstMessage = initialSend && initialSend.sid === selectedSid ? initialSend : null;
+  const conversationEvents = useMemo(() => firstMessage ? mergeConversationEvents(activityEvents, [
+    optimisticOperatorEvent(firstMessage.sid ?? '', firstMessage.requestId ?? '', firstMessage.text),
+    { type: 'ui.argus', agent_layer: 'manager', message_id: 'local-reply', request_id: firstMessage.requestId ?? '', text: '', status: 'running', live: true },
+  ]) : activityEvents, [activityEvents, firstMessage]);
+  const workspaceTreeQ = useWorkspaceTree(loadedSid, treeSid === loadedSid);
+  const promptHistoryList = useMemo(() => promptHistory(activityEvents), [activityEvents]);
+  const promptSources = useMemo<PromptSources | undefined>(() => loadedSid ? {
+    sid: loadedSid, tasks: snap?.backlog ?? [], history: promptHistoryList, files: workspaceTreeQ.data?.entries,
+    wantFiles: (want) => setTreeSid(want ? loadedSid : null),
+  } : undefined, [loadedSid, snap?.backlog, promptHistoryList, workspaceTreeQ.data]);
+  // Content kept from an earlier visit shows at once; until its first refresh
+  // lands it is marked as updating rather than presented as live.
+  const refreshingKept = [snapQ, transcriptQ].some(
+    (query) => query.data !== undefined && query.isFetching && !query.isFetchedAfterMount,
   );
   const activeManagerRequestId = loadedSid
     ? snap?.manager_requests?.filter(request => request.status === 'running').at(-1)?.request_id || ''
@@ -415,7 +387,6 @@ export default function App() {
       if (!current) {
         messageRequestRef.current = {
           id: ++messageEpochRef.current,
-          serverRequestId: activeManagerRequestId,
           sid: loadedSid,
           controller: new AbortController(),
           recovered: true,
@@ -427,64 +398,42 @@ export default function App() {
     if (current?.recovered && current.sid === loadedSid) {
       messageRequestRef.current = null;
       setChatPending(false);
-      setManagerSteps([]);
-      void transcriptQ.refetch();
     }
-  }, [activeManagerRequestId, loadedSid, transcriptQ.refetch]);
-  const journalQ = useJournal(activeSid, 20, overlay === 'inspector');
-  // The map view follows the stream at a beat, not per token.
-  const mapInput = useMemo(() => ({ sid: loadedSid, events, conversation: activityEvents }), [loadedSid, events, activityEvents]);
-  const mapHistory = useThrottledValue(mapInput, 250);
-  // A pending throttle belongs to its original project, even when the next
-  // project's snapshot is already cached and renders synchronously.
-  const mapEvents = mapHistory.sid === loadedSid ? mapHistory.events : [];
-  const mapConversationEvents = mapHistory.sid === loadedSid ? mapHistory.conversation : [];
-  const missionView = useMemo(
-    () => snap ? projectMissionView(snap, activityEvents, artifactsQ.data ?? []) : null,
-    [activityEvents, artifactsQ.data, snap],
-  );
+  }, [activeManagerRequestId, loadedSid]);
   const {
     answerPendingReply,
     pendingReply,
     pendingReplyBusy,
-    pendingReplyError,
-    pendingReplyOpen,
-    setPendingReplyOpen,
   } = usePendingReplySession({
-    activeSid,
-    currentTaskId: missionView?.mission.id,
-    // The map surfaces decisions through its banner and node highlight; the
-    // modal would cover the very trajectory the operator came to inspect.
-    autoOpen: workspaceView !== 'map',
+    activeSid: loadedSid,
     backlog: snap?.backlog,
     notify,
     pendingQuestions: snap?.pending_questions,
     refetchSnapshot: snapQ.refetch,
   });
-  const reviewActivity = snap?.daemon.alive && missionView?.routing.vertical === 'research'
-    ? missionView.active_role.startsWith('reviewer') ? 'reviewing'
-      : missionView.active_role.startsWith('engineer') ? 'revising' : undefined
-    : undefined;
-  const conversationDelivery = useMemo(
+  const delivery = useMemo(
     () => latestConversationDelivery(activityEvents),
     [activityEvents],
   );
-  const delivery = selectActiveDelivery(conversationDelivery, missionView?.delivery ?? null, activityEvents);
-  const hasUnfinishedWork = snap?.backlog.some((item) =>
-    ['pending', 'running', 'in_progress', 'claimed'].includes(item.status),
-  ) ?? false;
-  const operatorTaskComplete = missionIsComplete(missionView)
-    && !hasUnfinishedWork
-    && !snap?.continuous?.enabled;
-  const completionId = loadedSid && operatorTaskComplete && missionView?.mission.id
-    ? `completion:${loadedSid}:${missionView.mission.id}`
-    : '';
-  completionContextRef.current = {
-    sid: loadedSid || '',
-    completionId,
-    view: missionView,
-    artifacts: artifactsQ.data ?? [],
-  };
+  const attention = useMemo(() => projectAttention({
+    snapshot: loadedSid ? snap : undefined,
+    delivery,
+    zh: locale === 'zh-CN',
+  }), [loadedSid, snap, delivery, locale]);
+  const projectBusy = useMemo(() => {
+    if (!snap?.daemon.alive) return false;
+    const state = currentWorkStatus(snap).state;
+    return state === 'running' || state === 'waiting';
+  }, [snap]);
+  useAttentionSignals({
+    projectId: loadedSid,
+    notificationsEnabled: notifications.enabled,
+    projectName: projects.find(project => project.id === activeSid)?.display_name?.trim()
+      || (loadedSid === activeSid ? snap?.session.display_name?.trim() || snap?.session.objective.split('\n')[0]?.trim() : '') || '',
+    attention,
+    zh: locale === 'zh-CN',
+    running: projectBusy,
+  });
   const openPreview = useCallback(() => {
     expandPreview();
   }, [expandPreview]);
@@ -494,507 +443,393 @@ export default function App() {
       if (userInitiated) setWorkspaceView('map');
       return;
     }
-    if (workspaceView === 'map') { setArtifactPath(target); return; }
+    if (workspaceView === 'map' || !artifactsQ.data?.some(file => file.path === target)) {
+      setArtifactPath(target);
+      return;
+    }
     setRightPanelOpen(true);
     setMobileView('preview');
     setPreviewPathRequest((current) => ({ path: target, token: current.token + 1 }));
-  }, [setMobileView, setRightPanelOpen, setWorkspaceView, workspaceView]);
-  const deliveryCenter = useDeliveryCenter(loadedSid, Boolean(snap) && !transcriptQ.isPending, delivery, !artifactPath && !hasPendingDeliveryDependents(snap?.backlog ?? [], delivery?.item_id));
+  }, [artifactsQ.data, setMobileView, setRightPanelOpen, setWorkspaceView, workspaceView]);
+  const deliveryCenter = useDeliveryCenter(loadedSid);
   const openDelivery = deliveryCenter.open;
+  const composeContext = (text: string) => {
+    if (!loadedSid || loadedSid !== sidRef.current || kiosk) return false;
+    const next = [composerDraft, text].filter(Boolean).join('\n\n');
+    if (next.length > MESSAGE_TEXT_MAX_CHARS) { notify('error', t('chat.messageTooLong')); return false; }
+    setComposerDraft(next);
+    setOverlay('none');
+    setArtifactPath(null);
+    deliveryCenter.close();
+    setWorkspaceView('activity');
+    setMobileView('activity');
+    setComposerFocus(value => value + 1);
+    return true;
+  };
+  const reviseArtifact = (path: string) => composeContext(locale === 'zh-CN'
+    ? `请继续修改当前项目的成果文件：${path}\n修改要求：`
+    : `Please revise this result in the current project: ${path}\nRequested changes:`);
+  const editArtifact = (path: string) => {
+    setEditor({ path }); setArtifactPath(null); deliveryCenter.close();
+  };
+  // Editing keeps versions, which only a server that has them offers.
+  const onEditArtifact = kiosk || !editions ? undefined : editArtifact;
+  const useMaterial = (title: string, content: string, scope: string) => {
+    if (!loadedSid || loadedSid !== sidRef.current || kiosk) return;
+    const name = `${title.replace(/[\\/:*?"<>|]/g, '-')}.md`;
+    const file = new File([`# ${title}\n\n${scope}\n\n---\n\n${content}`], name, { type: 'text/markdown' });
+    const { accepted, issues } = addComposerFiles(composerAttachments, [file]);
+    if (issues.length || !accepted.length) {
+      notify('error', locale === 'zh-CN' ? '资料未加入：请检查附件数量和大小限制，或先移除一个附件。' : 'Material was not added. Check attachment size/count limits or remove an attachment first.');
+      return;
+    }
+    changeComposerAttachments([...composerAttachments, ...accepted]);
+    setOverlay('none');
+    setWorkspaceView('activity');
+    setMobileView('activity');
+    setComposerFocus(value => value + 1);
+    notify('info', locale === 'zh-CN' ? '资料已加入草稿，发送后生效。' : 'Added to the draft; it takes effect when you send.');
+  };
   const deliveryHistory = useMemo(() => {
     const receipts = new Map<string, DeliveryReceipt>();
     for (const event of activityEvents) {
       const receipt = event.delivery as DeliveryReceipt | undefined;
       if (receipt?.delivery_id && Array.isArray(receipt.targets)) receipts.set(receipt.delivery_id, receipt);
     }
-    for (const receipt of [missionView?.delivery, delivery]) {
+    for (const receipt of [delivery]) {
       if (receipt) receipts.set(receipt.delivery_id, receipt);
     }
     return [...receipts.values()].filter((receipt) => deliveryFiles(receipt).length).sort((a, b) => b.delivered_at - a.delivered_at);
-  }, [activityEvents, missionView?.delivery, delivery]);
-  useEffect(() => {
-    if (loadedSid && delivery?.delivery_id) void queryClient.invalidateQueries({ queryKey: ['artifacts', loadedSid], exact: true });
-  }, [loadedSid, delivery?.delivery_id, queryClient]);
-  useEffect(() => {
-    if (!loadedSid) return;
-    const previous = observedCompletionRef.current;
-    if (!previous || previous.sid !== loadedSid) {
-      // Opening an already-completed project must not replay an old OS toast.
-      observedCompletionRef.current = { sid: loadedSid, id: completionId || null };
-      return;
-    }
-    if (!completionId) {
-      observedCompletionRef.current = { sid: loadedSid, id: null };
-      return;
-    }
-    if (previous.id === completionId) return;
-
-    // Let the completion-triggered artifact refresh land so the native toast's
-    // single action can open the best delivered file immediately.
-    const timer = window.setTimeout(() => {
-      const current = completionContextRef.current;
-      if (current.sid !== loadedSid || current.completionId !== completionId || !current.view) return;
-      const receipt = current.view.delivery;
-      const artifact = selectCompletionArtifact(current.artifacts);
-      const payload = completionNotificationPayload({
-        completionId,
-        sessionId: loadedSid,
-        title: receipt?.title || current.view.mission.title || t('mission.taskCompleted'),
-        summary: receipt?.summary || current.view.mission.summary,
-        path: receipt?.primary_target?.path || artifact?.path,
-      });
-      if (payload) void notifyDesktopCompletion(payload);
-      observedCompletionRef.current = { sid: loadedSid, id: completionId };
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [completionId, loadedSid, t]);
+  }, [activityEvents, delivery]);
+  const deliveryCount = deliveryHistory.length;
   cancelDeliveryNavigationRef.current = useDesktopDeliveryNavigation({
     selectedSid, loadedSid, sidRef, snapshotError: snapQ.error, queryClient,
     receipts: transcriptQ.isPending ? [] : deliveryHistory,
-    completionId,
     // Notification navigation uses the same selection path but is not a new
-    // manual intent. Ordinary sidebar/palette/command selections cancel it.
+    // manual intent. Ordinary sidebar/palette selections cancel it.
     selectProject: (id) => { selectProjectBase(id); setSidebarOpen(false); },
     openDelivery,
     focusPath: (path) => {
       // A verified file can precede its listing refresh. The side preview only
       // selects listed files; use the existing direct modal rather than its
       // default-file fallback when the target has not reached that index yet.
-      if (artifactsQ.data?.some(file => file.path === path && file.exists)) focusDeliveryPath(path);
+      if (artifactsQ.data?.some(file => file.path === path)) focusDeliveryPath(path);
       else setArtifactPath(path);
     },
     noPath: () => { setMobileView('activity'); setWorkspaceView('map'); },
     notify,
   });
-  // Keep a ref so the /clear handler can read the current length without being
-  // listed as a reactive dependency of commandHandlers.
-  const activityEventsRef = useRef(activityEvents);
-  activityEventsRef.current = activityEvents;
-  // Reset event view state (filter, query, clear mark) when the active project changes.
+  // Reset the local conversation when the active project changes, not when its page has loaded:
+  // a first message may be on its way already.
   useEffect(() => {
-    setEventFilter('all');
-    setEventQuery('');
     setLocalConversationEvents([]);
-    dispatchEventView({ kind: 'reset' });
-  }, [loadedSid]);
-  const actions = useProjectActions(activeSid, snap?.daemon_commands?.revision);
-  const manageActions = useProjectActions(
-    manageTargetSid,
-    manageSnapQ.data?.daemon_commands?.revision,
-  );
-  const resumeSession = useCallback(async (sid: string) => {
-    setResumingSid(sid);
+  }, [activeSid]);
+  const actions = useProjectActions(activeSid);
+  const manageActions = useProjectActions(manageTargetSid);
+  const daemonBusy = actions.startDaemon.isPending
+    || actions.stopDaemon.isPending
+    || manageActions.updateProject.isPending
+    || manageActions.deleteProject.isPending;
+
+  const actionFeedback = useCallback((success: string) => ({
+    onSuccess: () => notify('success', success),
+    onError: (error: Error) => notify('error', errorText(error), error),
+  }), [notify]);
+
+  const requestStartDaemon = useCallback(() =>
+    actions.startDaemon.mutate(undefined, actionFeedback(t('daemon.startRequested'))),
+  [actionFeedback, actions.startDaemon, t]);
+
+  /** Interrupt the current work; the conversation records what waits for Resume. */
+  const requestStopDaemon = useCallback(() =>
+    actions.stopDaemon.mutate(undefined, {
+      onError: (error: Error) => notify('error', errorText(error), error),
+    }),
+  [notify, actions.stopDaemon, t]);
+
+  const manageRenameProject = useCallback(async (name: string): Promise<boolean> => {
+    if (!manageTargetSid) return false;
     try {
-      await api.startDaemon(sid);
-      await projectsQ.refetch();
-      notify('success', t('sidebar.resumeSuccess'));
+      await manageActions.updateProject.mutateAsync({ sid: manageTargetSid, name });
+      notify('success', t('project.renamed'));
+      return true;
     } catch (error) {
-      notify('error', t('sidebar.resumeFailed', { error: errorText(error) }));
-    } finally {
-      setResumingSid(null);
+      notify('error', errorText(error), error);
+      return false;
     }
-  }, [notify, projectsQ, t]);
-  const {
-    daemonBusy,
-    manageDeleteProject,
-    manageStopDaemon,
-    manageRenameProject,
-    manageStartDaemon,
-    requestDispose,
-    requestManageSession,
-    requestStartDaemon,
-    requestStopDaemon,
-    requestStopIteration,
-    toggleContinuous,
-  } = useProjectDaemonActions({
-    actions,
-    manageActions,
-    manageTargetSid,
-    setManageTargetSid,
-    activeSid,
-    clearProjectSelection,
-    continuous,
-    notify,
-    refetchProjects: projectsQ.refetch,
-    selectProject,
-    setDaemonManageOpen,
-  });
-  const renameCurrentProject = useCallback(async (name: string) => {
-    if (!activeSid) return;
-    const result = await actions.updateProject.mutateAsync({ sid: activeSid, name });
-    notify('success', `Renamed to "${result.name}".`);
-  }, [actions.updateProject, activeSid, notify]);
-  const commandHandlers = useMemo<WebCommandHandlers>(() => buildWebCommandHandlers({
-    activeSid,
-    activityEventsRef,
-    notify,
-    onClearEvents: (offset) => dispatchEventView({ kind: 'clear', offset }),
-    onDispose: requestDispose,
-    onOpenConfig: () => setOverlay('config'),
-    onOpenDoctor: () => setOverlay('doctor'),
-    onOpenHelp: () => setOverlay('help'),
-    onOpenIdentity: () => setOverlay('identity'),
-    onOpenInspector: () => setOverlay('inspector'),
-    onOpenNewDaemon: startNewSession,
-    onOpenOperations: () => setOverlay('operations'),
-    onOpenSidebar: () => setSidebarOpen(true),
-    onOpenSkills: () => openSkillLibrary(undefined, 'global'),
-    onReconnectEvents: () => dispatchEventView({ kind: 'reconnect' }),
-    onRenameProject: renameCurrentProject,
-    onRewriteDraft: rewriteDraft,
-    onSelectProject: selectProject,
-    onSetArtifactPath: setArtifactPath,
-    onSetEventFilter: setEventFilter,
-    onSetEventQuery: setEventQuery,
-    onSetTaskItemId: setTaskItemId,
-    onSetWorkspaceView: setWorkspaceView,
-    onShowArtifacts: openPreview,
-    onStopIteration: requestStopIteration,
-    onStopWaiting: stopWaiting,
-    refetchSnapshot: snapQ.refetch,
-  }), [
-    activeSid,
-    notify,
-    openPreview,
-    openSkillLibrary,
-    renameCurrentProject,
-    requestDispose,
-    requestStopIteration,
-    rewriteDraft,
-    selectProject,
-    snapQ.refetch,
-    stopWaiting,
-    setWorkspaceView,
-  ]);
+  }, [manageActions.updateProject, manageTargetSid, notify, t]);
+
+  const manageDeleteProject = useCallback(async (): Promise<boolean> => {
+    if (!manageTargetSid) return false;
+    try {
+      const deletedSid = manageTargetSid;
+      const deleted = await manageActions.deleteProject.mutateAsync();
+      setDaemonManageOpen(false);
+      setSidebarOpen(false);
+      setManageTargetSid(null);
+      const refreshed = await projectsQ.refetch();
+      if (deletedSid === activeSid) {
+        const next = rankProjects(refreshed.data?.projects ?? [])[0];
+        if (next) selectProject(next.id, 'replace');
+        else {
+          setComposerFocus(0);
+          clearProjectSelection('replace');
+        }
+      }
+      notify('success', t('project.trashed'), undefined, {
+        label: t('project.undoDelete'),
+        onClick: async () => {
+          try {
+            const restored = await api.restoreTrash(deleted.trash_path.split(/[\\/]/).at(-1)!);
+            await projectsQ.refetch();
+            selectProject(restored.sid);
+            notify('success', t('project.restored'));
+          } catch (error) {
+            notify('error', errorText(error), error);
+          }
+        },
+      });
+      return true;
+    } catch (error) {
+      notify('error', errorText(error), error);
+      return false;
+    }
+  }, [activeSid, clearProjectSelection, manageActions.deleteProject, manageTargetSid, notify, projectsQ.refetch, selectProject, setDaemonManageOpen, setManageTargetSid, setSidebarOpen, t]);
+
+  const requestManageSession = useCallback((projectId: string) => {
+    setManageTargetSid(projectId);
+    setDaemonManageOpen(true);
+  }, [setDaemonManageOpen, setManageTargetSid]);
+
+  // The one stop: a send still waiting on its uploads is withdrawn, as nothing of it reached the
+  // server; what is under way there stops, a message cut off waiting for Resume.
+  const stopWork = () => {
+    const request = messageRequestRef.current;
+    if (request?.uploading) {
+      cancelActiveMessage();
+      notify('info', locale === 'zh-CN' ? '已取消发送。附件会继续上传，文字和附件都还在输入框里。' : 'Sending cancelled. Uploads continue; your text and files stay in the composer.');
+    }
+    if (snap?.daemon.alive || (request && !request.uploading)) requestStopDaemon();
+  };
   useGlobalKeyboardShortcuts({
     focusComposer: () => setComposerFocus((value) => value + 1),
     openHelp: () => setOverlay('help'),
-    toggleKiosk: () => setKiosk((value) => !value),
     togglePalette: () => setOverlay((current) => current === 'palette' ? 'none' : 'palette'),
-    toggleReasoning: () => setShowReasoning((value) => !value),
-    toggleSidebarCollapse: () => setLeftPanelOpen((value) => !value),
+    toggleSidebarCollapse: toggleSidebar,
   });
 
-  const sendMessage = async (text: string, attachments: File[] = [], observe?: DispatchObserver): Promise<boolean> => {
-    const requestSid = activeSid;
-    if (!requestSid || requestSid !== sidRef.current || messageSubmitLockRef.current || messageRequestRef.current) return false;
-    const requestEpoch = messageEpochRef.current;
-
-    messageSubmitLockRef.current = true;
-    let requestId: number;
-    let serverRequestId: string;
-    let controller: AbortController;
+  const prepareMessageAttachments = async (requestSid: string, files: File[], options?: AttachmentUploadOptions, signal: AbortSignal = new AbortController().signal): Promise<UploadedAttachment[]> => {
+    if (!files.length && !options?.ready?.length) return [];
+    const known = options?.completed ?? new Map<File, never>();
+    if (files.some(file => !known.has(file))) setWaitingForUploads(true);
     try {
-      if (!attachments.length) {
-        const command = await dispatchWebCommand(text, commandHandlers);
-        if (command.kind === 'handled') { observe?.({ type: 'settled', outcome: 'message' }); return true; }
-        if (command.kind === 'error') {
-          notify('error', command.message);
-          return false;
-        }
-      }
+      const completed = await draftUploads.settle(requestSid, files, known, signal);
+      signal?.throwIfAborted();
+      for (const [file, attachment] of completed) if (!known.has(file)) options?.onUploaded?.(file, attachment);
+      return (await api.uploadAttachments(requestSid, files, signal, { ready: options?.ready, completed })).attachments;
+    } finally { setWaitingForUploads(false); }
+  };
 
-      // Command dispatch yields even for ordinary text. A switch during that
-      // yield must not create a new request after the old wait was cancelled.
-      if (sidRef.current !== requestSid || messageEpochRef.current !== requestEpoch) return false;
-      requestId = ++messageEpochRef.current;
-      serverRequestId = newRequestId();
-      controller = new AbortController();
-      messageRequestRef.current = { id: requestId, serverRequestId, sid: requestSid, controller };
-    } finally {
-      messageSubmitLockRef.current = false;
-    }
-
-    const isCurrent = () => {
-      const request = messageRequestRef.current;
-      return Boolean(
-        request
-        && request.id === requestId
-        && request.sid === requestSid
-        && sidRef.current === requestSid
-        && !controller.signal.aborted
-      );
+  const sendMessage = async (text: string, attachments: File[] = [], uploadOptions?: AttachmentUploadOptions, draft?: DraftSnapshot): Promise<boolean> => {
+    const requestSid = activeSid;
+    if (rewriting || !requestSid || requestSid !== sidRef.current || messageRequestRef.current || draft && !draft.requestId) return false;
+    const requestId = ++messageEpochRef.current;
+    const serverRequestId = draft?.requestId || newRequestId();
+    const controller = new AbortController();
+    messageRequestRef.current = { id: requestId, sid: requestSid, controller };
+    const isCurrent = () => messageRequestRef.current?.id === requestId
+      && sidRef.current === requestSid && !controller.signal.aborted;
+    const reset = () => {
+      if (messageRequestRef.current?.id !== requestId) return;
+      messageRequestRef.current = null;
+      setChatPending(false);
+      setWaitingForUploads(false);
     };
-    const resetCurrentRequest = () => {
-      if (messageRequestRef.current?.id === requestId) {
-        messageRequestRef.current = null;
-        setChatPending(false);
-        setManagerSteps([]);
-      }
-    };
-
     setChatPending(true);
-    setManagerSteps([]);
-    let attachmentRefs: Array<{ attachment_id: string }> = [];
-    if (attachments.length) {
+    let attachmentRefs: UploadedAttachment[] = [];
+    if (attachments.length || uploadOptions?.ready?.length) {
+      if (messageRequestRef.current) messageRequestRef.current.uploading = true;
       try {
-        const uploaded = await api.uploadAttachments(
-          requestSid,
-          attachments,
-          controller.signal,
-        );
+        attachmentRefs = await prepareMessageAttachments(requestSid, attachments, uploadOptions, controller.signal);
         if (!isCurrent()) return false;
-        attachmentRefs = uploaded.attachments.map((attachment) => ({
-          attachment_id: attachment.attachment_id,
-        }));
+        if (messageRequestRef.current) messageRequestRef.current.uploading = false;
       } catch (error) {
-        if (isCurrent()) {
-          notify('error', t('chat.attachmentUploadFailed', { error: errorText(error) }));
-          resetCurrentRequest();
-        }
+        if (isCurrent()) { notify('error', t('chat.attachmentUploadFailed', { error: errorText(error) })); reset(); }
         return false;
       }
     }
-    const sameConversation = localConversationSid.current === requestSid;
-    localConversationSid.current = requestSid;
-    setLocalConversationEvents((current) => [
-      ...(sameConversation ? current : []),
-      optimisticOperatorEvent(requestSid, requestId, text),
-    ]);
-
-    const showManagerText = (
-      reply: unknown,
-      messageId = '',
-      fragmentMode: 'append' | 'snapshot' | 'auto' = 'auto',
-    ) => {
-      if (!isCurrent() || typeof reply !== 'string' || !reply.trim()) return;
-      setLocalConversationEvents((current) => mergeOptimisticManagerDelta(
-        current,
-        requestSid,
-        requestId,
-        reply,
-        messageId,
-        Date.now(),
-        fragmentMode,
-      ));
-    };
-
-    const dispatchTask = (result: Record<string, unknown>) => {
-      if (!isCurrent()) return;
-      const item = result.item as { id?: unknown } | undefined;
-      if (typeof item?.id === 'string') observe?.({ type: 'task', taskId: item.id });
-      const daemon = result.daemon && typeof result.daemon === 'object'
-        ? result.daemon as Record<string, unknown>
-        : null;
-      // Use result.reply (persisted by backend) as a non-durable accessibility
-      // notice — the conversation event is already in the transcript refetch.
-      const reply = typeof result.reply === 'string' ? result.reply : null;
-      if (daemon?.admission_required) {
-        notify(
-          'error',
-          reply || `Task queued, but all daemon slots are busy: ${String(daemon.error || 'operator action required')}`,
-        );
-      } else if (daemon && Number(daemon.rc ?? 0) !== 0) {
-        notify('error', reply || `Task queued, but executor did not start: ${String(daemon.error || 'unknown error')}`);
-      } else if (reply && !observe) {
-        notify('success', reply);
-      }
-      snapQ.refetch?.();
-    };
-
-    const finishMessage = (result: Record<string, unknown>) => {
-      if (!isCurrent()) return;
-      finishManagerMessage(result, {
-        dispatchTask,
-        notifyError: (error) => notify('error', error),
-        refetchTranscript: () => {
-          void transcriptQ.refetch();
-        },
-      });
-    };
-
-    // Dispatch the streaming work fire-and-forget so the draft clears immediately.
-    // Errors that surface during the stream are surfaced via notify().
+    // The draft and its request identity remain until the server confirms receipt.
+    // A user retry sends that same identity; the server alone prevents duplicate work.
     void (async () => {
-      let gotDelta = false;
-      let streamErr: Error | null = null;
-      // Append-only record of the real steps in this turn (see phaseTrail.ts).
-      // Kept in a local rather than state because React batches setManagerSteps
-      // and a reply block can land in the same tick as the phase before it.
-      let trail: PhaseStep[] = [];
+      let accepted = false;
+      let error: Error | null = null;
+      let named = Boolean(snap?.session.objective);
+      const accept = () => {
+        if (accepted) return;
+        accepted = true;
+        if (!isCurrent()) return;
+        const same = localConversationSid.current === requestSid;
+        localConversationSid.current = requestSid;
+        setLocalConversationEvents(current => [
+          ...(same ? current.filter(event => event.request_id !== serverRequestId) : []),
+          optimisticOperatorEvent(requestSid, serverRequestId, text, Date.now(), attachmentRefs),
+        ]);
+        if (draft) { consumeDraft(draft, attachments); draftUploads.forget(attachments); }
+        dismissUnconfirmedNotice();
+        if (!named) {
+          named = true;
+          void projectsQ.refetch();
+          void queryClient.invalidateQueries({ queryKey: ['snapshot', requestSid] });
+        }
+      };
       try {
         try {
           await api.messageStream(requestSid, text, {
-            onPhase: (label, role, meta) => {
-              if (!isCurrent() || meta.heartbeat) return;
-              trail = appendPhaseStep(trail, {
-                label,
-                role,
-                kind: meta.kind,
-                detail: meta.detail,
-                heartbeat: meta.heartbeat,
-                quietS: meta.quietS,
-                tool: meta.tool,
-                toolKind: meta.toolKind,
-                callId: meta.callId,
-                status: meta.status,
-                output: meta.output,
-              });
-              setManagerSteps(trail);
-              // Tool work shows up in the conversation as it happens, under
-              // the reply that is still being written.
-              const steps = trailToTurnSteps(trail);
-              if (steps.length) {
-                setLocalConversationEvents((current) => mergeOptimisticManagerSteps(
-                  current, requestSid, requestId, steps, Date.now(), true,
-                ));
+            onAccepted: accept,
+            onDelta: reply => {
+              accept();
+              if (isCurrent()) setLocalConversationEvents(current => mergeManagerReply(current, serverRequestId, reply));
+            },
+            onDone: result => {
+              accept();
+              if (!isCurrent() || result.kind === 'received') return;
+              setRouteOverride('auto');
+              void queryClient.invalidateQueries({ queryKey: ['artifacts', requestSid] });
+              if (result.kind === 'task') {
+                if (result.reply && !draft) notify('success', result.reply);
+                void snapQ.refetch();
               }
             },
-            onDelta: (block, messageId, fragmentMode) => {
-              if (!isCurrent()) return;
-              gotDelta = true;
-              showManagerText(
-                block,
-                messageId,
-                fragmentMode === 'append' || fragmentMode === 'snapshot'
-                  ? fragmentMode
-                  : 'auto',
-              );
-            },
-            onDone: (result) => {
-              if (!isCurrent()) return;
-              if (result.kind !== 'error') setRouteOverride('auto');
-              trail = closePhaseTrail(trail);
-              setManagerSteps(trail);
-              // Prefer the journaled steps: they carry real end times and
-              // outcomes. The local trail stands in when a turn had none.
-              const journaled = turnStepsFrom(result.steps);
-              const steps = journaled.length ? journaled : trailToTurnSteps(trail, Date.now() / 1000, true);
-              setLocalConversationEvents((current) => mergeOptimisticManagerSteps(
-                current, requestSid, requestId, steps, Date.now(), false,
-              ));
-              showManagerText(result.reply, '', 'snapshot');
-              finishMessage(result);
-              const item = result.item as { id?: unknown } | undefined;
-              if (result.kind !== 'task' || typeof item?.id !== 'string')
-                observe?.({ type: 'settled', outcome: result.kind === 'error' ? 'error' : 'message' });
-            },
-            onError: (err) => {
-              if (isCurrent()) streamErr = err;
-            },
-          }, {
-            signal: controller.signal,
-            attachments: attachmentRefs,
-            routeOverride,
-            requestId: serverRequestId,
-          });
-        } catch (error) {
-          if (isCurrent()) streamErr = error as Error;
+            onError: reason => { error = reason; },
+          }, { signal: controller.signal, attachments: attachmentRefs, routeOverride, requestId: serverRequestId });
+        } catch (reason) { error = reason as Error; }
+        if (isCurrent() && error) {
+          if (!accepted) {
+            notify('error', error instanceof ApiError && error.status ? errorText(error) : t('error.message_failed'), error);
+          }
         }
-
-        if (!isCurrent()) return;
-
-        if (streamErr) {
-          // Retrying the POST automatically can execute a task twice when the
-          // server accepted the first request but the SSE connection broke.
-          // Keep any partial reply visible and let the operator choose retry.
-          notify('error', managerStreamFailureMessage(streamErr, gotDelta));
-          observe?.({ type: 'settled', outcome: 'error' });
-        }
-      } finally {
-        // Whatever ended the turn, nothing in it is live any more.
-        setLocalConversationEvents((current) => settleOptimisticManagerTurn(current, requestId, Date.now()));
-        if (controller.signal.aborted) observe?.({ type: 'settled', outcome: 'cancelled' });
-        resetCurrentRequest();
-      }
+      } finally { reset(); }
     })();
-
-    return true; // draft clears immediately on dispatch, not when stream finishes
+    return true;
   };
 
-  // Stable ref so commandPaletteRows closures always call the latest sendMessage
-  // without re-creating all 34 command items on every render.
   const sendMessageRef = useRef(sendMessage);
+  /** The chief begins: its wakes as the operator ticked them, its name, then its first message. */
+  const startChief = async (needs: Need[], directions: string, at: string): Promise<boolean> => {
+    const sid = loadedSid;
+    if (!sid) return false;
+    const zh = locale === 'zh-CN';
+    try {
+      await api.setWakes(sid, {
+        repeat: { at, text: dailyText(zh) },
+        every: needs.includes('often') ? { hours: 4, text: everyText(zh) } : null,
+        on_rest: needs.includes('rest') ? restText(zh) : null,
+      });
+      await api.updateProject(sid, zh ? '总负责人' : 'Chief');
+    } catch (problem) {
+      notify('error', errorText(problem, locale));
+      return false;
+    }
+    return sendMessage(chiefRequest(zh, needs, directions));
+  };
   sendMessageRef.current = sendMessage;
 
-  const sendComposerMessage = async (text: string, files: File[] = [], observe?: DispatchObserver): Promise<boolean> => {
+  const workspaceRoots = useMemo(() => [snap?.session.workdir].filter((root): root is string => Boolean(root)), [snap?.session.workdir]);
+  const replyChoice = useCallback((choice: string) => { void sendMessageRef.current(choice); }, []);
+  const sendComposerMessage = async (_text: string, _files: File[] = [], options?: MapSendOptions): Promise<boolean> => {
+    if (rewriting) return false;
     const draft = captureDraft(sidRef.current);
-    if (!draft) return false;
-    let cleared: DraftSnapshot | null = null;
-    let failedBeforeAcceptance = false;
-    // /rewrite owns its pending revision until its preview lands, not a send.
-    const rewriteCommand = !files.length && parseCommand(text.trim())?.cmd?.id === 'rewrite';
-    const accepted = await sendMessage(text, files, (result) => {
-      if (result.type === 'settled' && result.outcome === 'error') {
-        failedBeforeAcceptance = true;
-        if (cleared) restoreDraft(cleared, draft);
-      }
-      if (sidRef.current === draft.sid) observe?.(result);
-    });
-    if (accepted && !failedBeforeAcceptance && !rewriteCommand) {
-      cleared = consumeDraft(draft, files);
+    if (!draft || !draft.requestId || draft.sid !== activeSid) return false;
+    const text = draft.text.trim();
+    const files = draft.attachments;
+    if (!text) return false;
+    if (draft.missingAttachments?.length) {
+      notify('error', locale === 'zh-CN' ? '刷新前的附件尚未上传。请重新选择，或在对话中移除提醒后再发送。' : 'Files selected before reloading were not uploaded. Select them again or discard their reminder in the conversation before sending.');
+      return false;
     }
-    return accepted;
+    const uploadOptions: AttachmentUploadOptions = {
+      ready: draft.uploaded?.filter(item => !item.file).map(item => item.attachment),
+      completed: new Map(draft.uploaded?.flatMap(item => item.file ? [[item.file, item.attachment] as const] : [])),
+      onUploaded: (file, attachment) => rememberUploaded(draft, file, attachment),
+    };
+    if (draft.sid !== sidRef.current) return false;
+    if (pendingReply) {
+      const accepted = await answerPendingReply(text, () => prepareMessageAttachments(draft.sid, files, uploadOptions));
+      if (accepted) {
+        consumeDraft(draft, files);
+        draftUploads.forget(files);
+      }
+      return accepted;
+    }
+    if (options?.whileRunning) {
+      if (files.length || draft.uploaded?.length) {
+        notify('error', t('chat.attachWhileRunning'));
+        return false;
+      }
+      // The running reply keeps its own request; this message is answered as the next turn.
+      try {
+        await api.queueFollowup(draft.sid, text, routeOverride, draft.requestId);
+      } catch (error) {
+        if (draft.sid === sidRef.current) notify('error', error instanceof ApiError && error.status ? errorText(error) : t('error.message_failed'), error);
+        return false;
+      }
+      if (draft.sid === sidRef.current) dismissUnconfirmedNotice();
+      consumeDraft(draft, files);
+      return true;
+    }
+    return sendMessage(text, files, uploadOptions, draft);
   };
+  const composerSendRef = useRef(sendComposerMessage);
+  composerSendRef.current = sendComposerMessage;
+  useEffect(() => {
+    if (!initialSend?.sid) return;
+    // The operator went elsewhere, or the send ended: its rows, or the draft, show it now.
+    if (selectedSid !== initialSend.sid || initialSend.sending && !chatPending) { setInitialSend(null); return; }
+    // Sent once the project is selected, while its page loads.
+    if (activeSid !== initialSend.sid || initialSend.sending) return;
+    setInitialSend({ ...initialSend, sending: true });
+    void composerSendRef.current(initialSend.text, initialSend.files);
+  }, [initialSend, selectedSid, activeSid, chatPending]);
+  useEffect(() => {
+    if (!searchTarget || loadedSid !== searchTarget.sid) return;
+    if (searchTarget.kind === 'artifact' && searchTarget.path) focusDeliveryPath(searchTarget.path);
+    else if (searchTarget.kind === 'edition' && searchTarget.path) setEditor({ path: searchTarget.path, version: searchTarget.version });
+    else if (searchTarget.kind === 'conversation') return; // The conversation consumes it after history is ready.
+    else if (searchTarget.task_id) {
+      setWorkspaceView('map'); setMobileView('activity');
+      return; // The map consumes the search result once its card is ready.
+    }
+    setSearchTarget(null);
+  }, [searchTarget, loadedSid, focusDeliveryPath, setWorkspaceView, setMobileView]);
 
   const paletteItems: PaletteItem[] = useMemo(() => {
-    const commandRows = commandPaletteRows(
-      COMMANDS,
-      (name) => { void sendMessageRef.current(name); },
-      (text) => { setComposerDraft(text); setComposerFocus((x) => x + 1); },
-      locale,
-    );
     const nav: PaletteItem[] = [
       ...(kiosk ? [] : [{ id: 'new', label: t('palette.newDaemon'), hint: '+', group: t('palette.view'), run: startNewSession }]),
-      { id: 'transcript', label: t('palette.openTranscript'), hint: '/transcript', group: t('palette.view'), run: () => setOverlay('transcript') },
+      { id: 'history-search', label: locale === 'zh-CN' ? '搜索历史与成果' : 'Search history and results', group: t('palette.view'), run: () => setSearchOpen(true) },
       { id: 'inspector', label: t('palette.openProject'), hint: t('palette.projectHint'), group: t('palette.view'), run: () => setOverlay('inspector') },
-      { id: 'operations', label: t('palette.openOperations'), hint: t('palette.operationsHint'), group: t('palette.view'), run: () => setOverlay('operations') },
-      { id: 'verticals', label: t('verticals.openStore'), hint: t('verticals.paletteHint'), group: t('palette.view'), run: () => setOverlay('verticals') },
+      { id: 'operations', label: t('palette.openOperations'), hint: t('palette.operationsHint'), group: t('palette.view'), run: openRuntimeControls },
       { id: 'help', label: t('help.title'), hint: '?', group: t('palette.view'), run: () => setOverlay('help') },
-      {
-        id: 'reasoning',
-        label: showReasoning ? t('palette.hideReasoning') : t('palette.showReasoning'),
-        hint: '⌘T',
-        group: t('palette.view'),
-        run: () => setShowReasoning((v) => !v),
-      },
-      {
-        id: 'kiosk',
-        label: kiosk ? t('palette.exitKiosk') : t('palette.enterKiosk'),
-        hint: '⌘.',
-        group: t('palette.view'),
-        run: () => setKiosk((v) => !v),
-      },
     ];
     const acts: PaletteItem[] = kiosk
       ? []
       : [
           { id: 'message', label: t('palette.messageArgus'), hint: '/', group: t('palette.action'), run: () => setComposerFocus((x) => x + 1) },
-          ...(messagePending
-            ? [{ id: 'cancel-message', label: t('palette.stopWaiting'), hint: 'Esc', group: t('palette.action'), run: stopWaiting }]
-            : []),
-          ...(continuous
-            ? [
-                {
-                  id: 'continuous',
-                  label: continuous.enabled ? t('palette.stopContinuous') : t('palette.startContinuous'),
-                  group: t('palette.action'),
-                  run: toggleContinuous,
-                },
-              ]
-            : []),
-          ...(snap?.daemon.control_available === false
-            ? []
-            : [
-                snap?.daemon.alive
-                  ? { id: 'stop', label: t('palette.stopDaemon'), group: t('palette.action'), run: requestStopDaemon }
-                  : { id: 'start', label: t('palette.startDaemon'), group: t('palette.action'), run: requestStartDaemon },
-              ]),
+          ...(snap?.daemon.resumable ? [{ id: 'start', label: t('palette.startDaemon'), group: t('palette.action'), run: requestStartDaemon }] : []),
         ];
     const proj: PaletteItem[] = projects.map((p) => ({
       id: `p-${p.id}`,
-      label: p.label || p.id,
-      hint: p.daemon_alive ? `● ${t('common.live')}` : '○',
-      keywords: `${p.id} ${p.display_name ?? ''} ${p.objective} ${p.daemon_alive ? 'live running' : 'stopped idle'}`,
+      label: shownName(p, locale === 'zh-CN', t('sidebar.unnamedSession')),
+      hint: p.daemon_alive ? t('common.live') : undefined,
+      keywords: `${p.id} ${p.display_name ?? ''} ${p.daemon_alive ? 'live running' : 'stopped idle'}`,
       group: t('palette.project'),
       run: () => selectProject(p.id),
     }));
-    return [...nav, ...acts, ...commandRows, ...proj];
+    return [...nav, ...acts, ...proj];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projects, snap?.daemon.alive, kiosk, showReasoning, continuous?.enabled, messagePending, stopWaiting, setComposerDraft, locale, t]);
+  }, [projects, snap?.daemon.resumable, kiosk, setComposerDraft, locale, t]);
 
   return (
-    <ProgressQuestionsProvider sid={activeSid} readOnly={kiosk}>
+    <DraftUploadContext.Provider value={draftUploadView}>
     <WorkspaceShell
       ref={shellRef}
       style={{
@@ -1006,15 +841,15 @@ export default function App() {
         error={connectionError}
         onRetry={() => {
           void projectsQ.refetch();
-          void projectCostsQ.refetch();
         }}
       />
       {deliveryCenter.selection && <ArtifactModal
         key={`${deliveryCenter.selection.sid}:${deliveryCenter.selection.receipt.delivery_id}`}
         sid={deliveryCenter.selection.sid} path={deliveryCenter.selection.path}
         delivery={deliveryCenter.selection.receipt} deliveries={deliveryHistory}
-        reviewActivity={deliveryCenter.selection.sid === loadedSid ? reviewActivity : undefined}
         onSelectDelivery={openDelivery} onSelectPath={deliveryCenter.selectPath} onClose={deliveryCenter.close}
+        onRevise={kiosk ? undefined : reviseArtifact}
+        onEdit={onEditArtifact}
       />}
       {!kiosk && sidebarOpen ? (
         <button
@@ -1026,13 +861,20 @@ export default function App() {
       ) : null}
       {!kiosk ? (
         <Sidebar
+          separator={sidebarShown ? (
+            <SplitHandle
+              label={t('common.resizeSessions')}
+              value={leftWidth}
+              min={220}
+              max={400}
+              onPointerDown={(event) => resizeSidebar('left', event)}
+              onReset={() => setLeftWidth(256)}
+              onNudge={(delta) => setLeftWidth((value) => Math.max(220, Math.min(400, value + delta)))}
+            />
+          ) : null}
+          onOpenTrash={() => { setTrashOpen(true); setSidebarOpen(false); }}
           projects={projects}
           activeId={activeSid}
-          activeWork={loadedSid ? {
-            sessionId: loadedSid,
-            status: currentWorkStatus(snap, missionView, activityEvents),
-            connected: connected && !snapQ.isError,
-          } : undefined}
           localCwd={localCwd}
           onSelect={(id) => {
             selectProject(id);
@@ -1040,172 +882,162 @@ export default function App() {
           }}
           onPrefetch={prefetchProject}
           onManage={requestManageSession}
-          onResume={(sid) => void resumeSession(sid)}
-          resumingId={resumingSid}
           onOpenPanel={(panel) => setOverlay(panel)}
-          onOpenSkills={openSkillLibrary}
-          onOpenWiki={openWiki}
-          onOpenVerticals={() => setOverlay('verticals')}
-          onNew={startNewSession}
+          onOpenLearning={openLearningLibrary}
+          onNew={() => { startNewSession(); setSidebarOpen(false); }}
+          onSearch={() => setSearchOpen(true)}
+          // The trial portal owns sign-in; a token kept here is this browser's own.
+          onSignOut={import.meta.env.VITE_ARGUS_HOSTED_TRIAL === '1' || !holdsToken() ? undefined : signOut}
           loading={projectsQ.isLoading}
-          creating={creatingDaemon}
+          creating={creating}
           error={projectsQ.isError ? errorText(projectsQ.error) : undefined}
           onRetry={() => void projectsQ.refetch()}
           mobileOpen={sidebarOpen}
-          collapsed={!leftPanelOpen}
-          onToggleCollapse={() => setLeftPanelOpen((value) => !value)}
+          onCloseMobile={() => setSidebarOpen(false)}
+          collapsed={!sidebarShown}
+          onToggleCollapse={toggleSidebar}
           themeMode={themeMode}
           onCycleTheme={cycleTheme}
         />
       ) : null}
-      {!kiosk && leftPanelOpen ? (
-        <SplitHandle
-          label={t('common.resizeSessions')}
-          value={leftWidth}
-          min={220}
-          max={400}
-          onPointerDown={(event) => resizeSidebar('left', event)}
-          onReset={() => setLeftWidth(256)}
-          onNudge={(delta) => setLeftWidth((value) => Math.max(220, Math.min(400, value + delta)))}
-        />
-      ) : null}
 
-      <main className="flex min-w-0 flex-1 overflow-x-hidden">
-        {snap ? (
+      {/* Both conversations (activity and the map's) show this project's files. */}
+      <SessionIdContext.Provider value={snap?.session.id ?? null}>
+      <WorkspaceRootsContext.Provider value={workspaceRoots}>
+      <main className="flex min-w-0 flex-1 flex-col overflow-x-hidden">
+        <ActionNotice notice={daemonManageOpen ? null : notice} onClose={dismissNotice} />
+        <div className="flex min-h-0 flex-1">
+        {showProject ? (
           <>
-            <section className={`${mobileView === 'activity' ? 'flex' : 'hidden'} ${workspaceView === 'map' && !kiosk ? 'mobile-scroll-region' : ''} glass-panel glass-panel--main h-full min-w-0 flex-1 flex-col lg:flex`}>
-              {workspaceView !== 'map' && <TopBar
-                events={activityEvents}
+            <section className={`${!snap || mobileView === 'activity' ? 'flex' : 'hidden'} ${workspaceView === 'map' && !kiosk ? 'mobile-scroll-region' : ''} glass-panel glass-panel--main h-full min-w-0 flex-1 flex-col min-[1200px]:flex`}>
+              {snap ? <TopBar
                 snap={snap}
                 streamOk={connected}
-                onStart={requestStartDaemon}
-                onStop={requestStopDaemon}
+                onStart={requestStartDaemon} onFocusComposer={focusComposer}
+                onStop={stopWork}
+                pending={messagePending}
+                showRunControl={workspaceView !== 'map'}
+                showStatus={workspaceView !== 'map'}
                 onManage={() => activeSid && requestManageSession(activeSid)}
                 busy={daemonBusy}
                 snapshotStale={snapQ.isError}
                 readOnly={kiosk}
-                missionView={missionView}
-              />}
+              /> : <WorkspaceHeader className="project-header">
+                <div className="topbar-title min-w-0 truncate text-[20px] font-semibold leading-7 text-ink">
+                  {shownName(projects.find(project => project.id === activeSid) ?? {}, locale === 'zh-CN', t('sidebar.unnamedSession'))}
+                </div>
+              </WorkspaceHeader>}
               <nav aria-label={t('mobile.views')} className="hidden h-11 shrink-0 items-center gap-3 border-b border-line/60 px-5 lg:flex">
                 <div className="workspace-tabs">
-                  <button type="button" onClick={() => setWorkspaceView('map')} className="workspace-tab" data-selected={workspaceView === 'map'}>{t('mobile.map')}</button>
-                  <button type="button" onClick={() => setWorkspaceView('activity')} className="workspace-tab" data-selected={workspaceView === 'activity'}>{t('mobile.activity')}</button>
+                  <button type="button" onClick={() => setWorkspaceView('activity')} className="workspace-tab" aria-current={workspaceView === 'activity' ? 'page' : undefined}>{t('mobile.activity')}</button>
+                  <button type="button" onClick={() => setWorkspaceView('map')} className="workspace-tab" aria-current={workspaceView === 'map' ? 'page' : undefined}>{t('mobile.map')}</button>
+                  <button type="button" onClick={() => setWorkspaceView('workbench')} className="workspace-tab" aria-current={workspaceView === 'workbench' ? 'page' : undefined}>{t('mobile.workbench')}</button>
                 </div>
-                <details className="workspace-more" onKeyDown={event => {
-                  if (event.key === 'Escape') { event.currentTarget.open = false; event.currentTarget.querySelector('summary')?.focus(); }
-                }}>
-                  <summary>{workspaceView === 'mission' ? t('mobile.mission') : workspaceView === 'workbench' ? t('mobile.workbench') : locale === 'zh-CN' ? '更多' : 'More'}</summary>
-                  <div className="workspace-more-menu" onClick={event => {
-                    if ((event.target as HTMLElement).closest('button')) event.currentTarget.closest('details')?.removeAttribute('open');
-                  }}>
-                    <button type="button" onClick={() => setWorkspaceView('mission')}>{t('mobile.mission')}</button>
-                    <button type="button" onClick={() => setOverlay('reading')}>{locale === 'zh-CN' ? '任务说明与依据' : 'Task explanation and evidence'}</button>
-                    <button type="button" onClick={() => setWorkspaceView('workbench')}>{t('mobile.workbench')}</button>
-                    {!kiosk ? <button type="button" onClick={() => setOverlay('operations')}>{t('mission.operations')}</button> : null}
-                  </div>
-                </details>
-                <button type="button" className="ml-auto px-2 py-1 text-sm text-ink-dim hover:text-ink" aria-expanded={rightPanelOpen}
+                <button type="button" className="ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2 py-1 text-sm text-ink-dim hover:text-ink"
+                  onClick={() => setOverlay('palette')} title={t('topbar.commandsHint', { keys: shortcut('K') })}>
+                  {t('topbar.commands')}
+                  <kbd className="rounded border border-line px-1 font-mono text-[11px] leading-4 text-ink-faint">{shortcut('K')}</kbd>
+                </button>
+                <button type="button" className="shrink-0 whitespace-nowrap px-2 py-1 text-sm text-ink-dim hover:text-ink" aria-expanded={rightPanelVisible}
                   onClick={() => {
-                    if (rightPanelOpen) { setRightPanelOpen(false); setMobileView('activity'); }
-                    else openPreview();
+                    if (rightPanelVisible) { setRightPanelOpen(false); setMobileView('activity'); }
+                    else { setPreviewPathRequest(current => ({ path: FILES_PATH, token: current.token + 1 })); openPreview(); }
                   }}>
-                  {locale === 'zh-CN' ? '文件' : 'Files'}{artifactsQ.data?.length ? ` · ${artifactsQ.data.filter(file => file.exists).length}` : ''}
+                  {locale === 'zh-CN' ? '成果与文件' : 'Results & files'}
                 </button>
               </nav>
-              {!kiosk && <LearningStatus sid={activeSid} onOpenKnowledge={() => openWiki()} onOpenSkills={() => openSkillLibrary()} />}
-              {workspaceView === 'map' && <Suspense fallback={<div className="m-auto text-sm text-ink-faint">{t('common.loading')}</div>}><MapPanel key={snap.session.id} snapshot={snap} events={mapEvents} managerSteps={managerSteps} draft={composerDraft} onDraftChange={setComposerDraft} onSend={sendComposerMessage} attachments={composerAttachments} onAttachmentsChange={setComposerAttachments} pending={messagePending} onCancel={stopWaiting} focusSignal={composerFocus} readOnly={kiosk} onOpenSettings={() => setOverlay('config')}
-                currentTaskId={missionView?.mission.id}
-                routeOverride={routeOverride} onRouteOverrideChange={setRouteOverride}
-                conversationEvents={mapConversationEvents} connected={connected} artifacts={artifactsQ.data ?? []}
-                deliveryCount={deliveryHistory.length} onOpenDelivery={() => {
-                  const selection = defaultDeliverySelection(deliveryHistory, missionView?.routing.vertical || '');
+              {snap ? <>
+              {workspaceView === 'map' && <Suspense fallback={<div className="m-auto text-sm text-ink-faint">{t('common.loading')}</div>}><MapPanel requestedTaskId={searchTarget?.sid === loadedSid ? searchTarget.task_id : undefined} onTaskLocated={() => setSearchTarget(null)} key={snap.session.id} immersive={mapImmersive} onImmersiveChange={setMapFull} snapshot={snap} pending={messagePending} readOnly={kiosk}
+                onStopWork={stopWork} onResumeTeam={requestStartDaemon} onFocusComposer={focusComposer} teamBusy={daemonBusy}
+                conversationEvents={activityEvents} conversationPagination={conversationPagination} connected={connected} artifacts={artifactsQ.data ?? []}
+                deliveryCount={deliveryCount} onOpenDelivery={() => {
+                  const selection = defaultDeliverySelection(deliveryHistory);
                   if (selection) openDelivery(selection.receipt, selection.path);
                 }}
-                onOpenReceipt={openDelivery} onOpenArtifact={setArtifactPath} onAnswer={() => setPendingReplyOpen(true)}
+                onOpenReceipt={openDelivery} onOpenArtifact={setArtifactPath}
+                deliveries={deliveryHistory}
               /></Suspense>}
-              <div className={`${workspaceView === 'workbench' || workspaceView === 'map' ? 'hidden' : 'flex'} min-h-0 flex-1 flex-col`}>
-                <GuardianBanner alert={guardianAlert} />
+              <div className={`${workspaceView === 'activity' ? 'flex' : 'hidden'} workspace-view-surface min-h-0 flex-1 flex-col`}>
                 {/* The mobile activity minimum includes its header/status and 120px of conversation. */}
-                {standardWorkspaceView === 'mission' && missionView ? (
-                  <MissionControl
-                    events={activityEvents}
-                    connected={connected && !snapQ.isError}
-                    view={missionView}
-                    sid={snap.session.id}
-                    snapshot={snap}
-                    gitDiff={gitDiffQ.data}
-                    artifacts={artifactsQ.data}
-                    onOpenArtifact={focusDeliveryPath}
-                    onOpenDelivery={openDelivery}
-                    onNotify={notify}
-                    onAsk={kiosk ? undefined : draft => { setComposerDraft(previous => previous.trim() ? `${previous}\n\n${draft}` : draft); setComposerFocus(value => value + 1); }}
-                  />
-                ) : (
                   <div className={`flex flex-1 flex-col ${compactViewport ? 'min-h-0' : 'min-h-[209px] lg:min-h-0'}`}>
+                  <ReplyChoiceContext.Provider value={kiosk ? null : replyChoice}>
                   <EventStream
                     key={loadedSid}
                     snapshot={snap}
-                    missionView={missionView}
-                    events={activityEvents}
+                    events={conversationEvents}
                     connected={connected && !snapQ.isError}
-                    showReasoning={showReasoning}
-                    onToggleReasoning={() => setShowReasoning((value) => !value)}
+                    showReasoning={false}
                     historyStatus={historyStatus}
-                    historyRefreshing={transcriptQ.isFetching}
+                    historyRefreshing={transcriptQ.isRefetching}
+                    {...conversationPagination}
+                    refreshingKept={refreshingKept}
                     onRetryHistory={() => void transcriptQ.refetch()}
                     embedded
-                    filter={eventFilter}
-                    query={eventQuery}
-                    skipFirst={eventView.skipFirst}
                     artifacts={artifactsQ.data}
                     onOpenArtifact={focusDeliveryPath}
                     onOpenDelivery={openDelivery}
+                    onCompose={kiosk ? undefined : composeContext}
+                    emptyState={!kiosk && projects.some(row => row.id === loadedSid && row.chief) ? <ChiefNeeds zh={locale === 'zh-CN'} onStart={startChief} /> : undefined}
+                    onConversationAction={kiosk ? undefined : text => {
+                      if (composerDraft && !window.confirm(locale === 'zh-CN' ? '替换输入框中尚未发送的草稿？' : 'Replace the unsent composer draft?')) return;
+                      setComposerDraft(text); setComposerFocus(value => value + 1);
+                    }}
+                    requestedMessageTs={searchTarget?.sid === loadedSid && searchTarget.kind === 'conversation' ? Number(searchTarget.ts) : undefined}
+                    onMessageLocated={() => setSearchTarget(null)}
+                    rememberPosition
                   />
+                  </ReplyChoiceContext.Provider>
                   </div>
-                )}
-                {!kiosk ? (
+                {/* Not while its draft is the first message on its way, shown above. */}
+                {!kiosk && composerRequestId !== initialSend?.requestId ? (
                   <div className="composer-dock shrink-0 px-4 pt-3">
                     <div className="mx-auto w-full max-w-full lg:max-w-[61.8vw]">
-                    <PendingBanner
-                      questions={snap.pending_questions ?? []}
-                      backlog={snap.backlog}
-                      currentTaskId={missionView?.mission.id}
-                      onAnswer={() => setPendingReplyOpen(true)}
-                    />
+                    {activeSid ? <ExperimentRuns sid={activeSid} /> : null}
                     <ChatBox
                       key={activeSid || 'no-session'}
                       value={composerDraft}
                       attachments={composerAttachments}
-                      onAttachmentsChange={setComposerAttachments}
+                      onAttachmentsChange={changeComposerAttachments}
                       onChange={setComposerDraft}
                       onSend={sendComposerMessage}
-                      onCancel={stopWaiting}
-                      disabled={!activeSid}
-                      pending={messagePending}
+                      disabled={!loadedSid || pendingReplyBusy}
+                      pending={pendingReply ? pendingReplyBusy : messagePending}
+                      answeringRole={pendingReply ? questionRole(pendingReply) : undefined}
                       focusSignal={composerFocus}
                       embedded
-                      steps={managerSteps}
                       onRewrite={rewriteDraft}
+                      onUndoRewrite={undoRewrite}
                       rewriting={rewriting}
-                      slashSelection={slashSelection}
-                      onSlashSelectionChange={setSlashSelection}
+                      completionSelection={completionSelection}
+                      onCompletionSelectionChange={setCompletionSelection}
                       routeOverride={routeOverride}
-                      onRouteOverrideChange={setRouteOverride}
+                      onRouteOverrideChange={setRoute}
+                      completion={promptSources}
+                      pendingNote={waitingForUploads ? (locale === 'zh-CN' ? '附件还在上传，传完后自动发送' : 'Waiting for uploads; sends automatically when they finish') : undefined}
+                      footer={activeSid ? <ComposerRuntime sid={snap.session.id} roles={snap.roles} running={snap.daemon.alive || Boolean(snap.manager_requests?.length)} lastCall={snap.last_call} onOpenSettings={openSettings} /> : undefined}
                     />
+                    {(missingAttachments.length > 0 || draftStorageError) && <div className="draft-status" role="status">
+                      {draftStorageError ? <span>{locale === 'zh-CN' ? '浏览器未能保存草稿，请在离开前复制内容。' : 'This browser could not save the draft. Copy it before leaving.'}</span> : null}
+                      {missingAttachments.length > 0 && <><span className="text-warn">{locale === 'zh-CN' ? '刷新前的附件尚未上传，请重新选择：' : 'Unuploaded files must be selected again: '}{missingAttachments.join('、')}</span><button type="button" onClick={dismissMissingAttachments}>{locale === 'zh-CN' ? '不再使用这些附件' : 'Discard missing attachments'}</button></>}
+                    </div>}
                     </div>
                   </div>
                 ) : null}
               </div>
               {workbenchOpened && activeSid ? (
-                <div className={`${workspaceView === 'workbench' ? 'flex' : 'hidden'} min-h-0 flex-1`}>
+                <div className={`${workspaceView === 'workbench' ? 'flex' : 'hidden'} workspace-view-surface min-h-0 flex-1`}>
                   <Suspense fallback={<div className="flex min-h-0 flex-1 items-center justify-center text-xs text-ink-faint">{t('common.loading')}</div>}>
-                    <ResearchWorkbenchPanel sid={activeSid} active={workspaceView === 'workbench'} />
+                    <ResearchWorkbenchPanel sid={activeSid} active={workspaceView === 'workbench'} readOnly={kiosk} runtimeRequest={runtimeRequest}
+                      snapshot={loadedSid ? snap : undefined} failed={snapQ.isError}
+                      refresh={() => void snapQ.refetch()} />
                   </Suspense>
                 </div>
               ) : null}
+              </> : <EventStream events={firstMessage ? conversationEvents : []} connected={false} showReasoning={false} embedded showHeader={false}
+                historyStatus={snapQ.isError ? 'error' : firstMessage ? 'ready' : 'loading'} onRetryHistory={() => void snapQ.refetch()} />}
             </section>
-            {rightPanelOpen && workspaceView !== 'map' ? (
-              <SplitHandle
+            {snap && rightPanelVisible && workspaceView !== 'map' ? (
+              <div className="hidden min-[1200px]:contents"><SplitHandle
                 label={t('common.resizePreview')}
                 value={rightWidth}
                 min={320}
@@ -1213,25 +1045,24 @@ export default function App() {
                 onPointerDown={(event) => resizeSidebar('right', event)}
                 onReset={() => setRightWidth(PREVIEW_DEFAULT_WIDTH)}
                 onNudge={(delta) => setRightWidth((value) => Math.max(320, Math.min(PREVIEW_MAX_WIDTH, value - delta)))}
-              />
+              /></div>
             ) : null}
 
-            {((rightPanelOpen && workspaceView !== 'map') || mobileView === 'preview') && <aside
+            {snap && rightPanelVisible && <aside
               data-resizable-panel="right"
-              className={`${mobileView === 'preview' ? 'flex' : 'hidden'} relative min-w-0 flex-1 flex-col overflow-hidden border-l border-line/60 bg-panel lg:flex lg:flex-none lg:w-[var(--preview-width)]`}>
-              <div className="lg:hidden">
+              className={`${mobileView === 'preview' ? 'flex' : 'hidden'} relative min-w-0 flex-1 flex-col overflow-hidden border-l border-line/60 bg-panel min-[1200px]:flex min-[1200px]:flex-none min-[1200px]:w-[var(--preview-width)]`}>
+              <div className="min-[1200px]:hidden">
                 <TopBar
-                  events={activityEvents}
                   snap={snap}
                   streamOk={connected}
-                  onStart={requestStartDaemon}
-                  onStop={requestStopDaemon}
+                  onStart={requestStartDaemon} onFocusComposer={focusComposer}
+                  onStop={stopWork}
+                  pending={messagePending}
                   onManage={() => activeSid && requestManageSession(activeSid)}
                   busy={daemonBusy}
                   snapshotStale={snapQ.isError}
                   readOnly={kiosk}
-                  missionView={missionView}
-                />
+                  />
               </div>
               <ResearchCanvas
                 snapshot={snap}
@@ -1244,18 +1075,25 @@ export default function App() {
                 className="min-h-0 flex-1 mobile-scroll-region"
                 embedded
                 onCollapse={() => { setRightPanelOpen(false); setMobileView('activity'); }}
-                missionView={missionView}
-                activityEvents={activityEvents}
                 requestedPath={previewPathRequest.path}
                 requestedPathToken={previewPathRequest.token}
-                routeVisible={workspaceView !== 'mission'}
+                filesFirst
+                latestDelivery={deliveryHistory[0] ?? null}
+                deliveriesLoaded={transcriptQ.isFetchedAfterMount && Boolean(snap)}
+                onOpenDelivery={(receipt) => openDelivery(receipt)}
+                loading={artifactsQ.isLoading}
+                onRevise={kiosk ? undefined : reviseArtifact}
+                onEdit={onEditArtifact}
+                onRetry={() => void artifactsQ.refetch()}
               />
             </aside>}
           </>
-        ) : (
+        ) : null}
+        {/* While the project is made the start page stays, out of sight, for a failure to return to as it was. */}
+        {(!showProject || creating) && (
           <Landing
-            loading={projectsQ.isLoading || Boolean(activeSid && snapQ.isLoading)}
-            hasProjects={projects.length > 0}
+            loading={projectsQ.isLoading}
+            hasProjects={projects.length > 0 && !starting}
             error={
               projectsQ.isError && projects.length === 0
                 ? landingErrorText(projectsQ.error)
@@ -1267,96 +1105,78 @@ export default function App() {
               void projectsQ.refetch();
               if (activeSid) void snapQ.refetch();
             }}
+            focusSignal={composerFocus}
+            onFocusComposer={() => setComposerFocus(value => value + 1)}
             onNew={startNewSession}
+            onSubmit={async (text, files, workdir) => {
+              if (initialSend) return false;
+              setInitialSend({ sid: null, text, files });
+              setWorkspaceView('activity'); setMobileView('activity');
+              const sid = await createDaemon('', workdir);
+              setInitialSend(sid ? { sid, text, files, requestId: seedDraft(sid, text, files).requestId } : null);
+              return Boolean(sid);
+            }}
             onChoose={() => setSidebarOpen(true)}
             canCreate={!kiosk}
+            creating={creating}
+            createError={createError}
+            onWorkdirChange={clearCreateError}
+            workdirs={[...new Set(projects.map(project => project.workdir).filter((path): path is string => Boolean(path)))]}
           />
         )}
+        </div>
       </main>
+      </WorkspaceRootsContext.Provider>
+      </SessionIdContext.Provider>
 
       {/* global overlays */}
-      <Modal open={overlay === 'skills'} onClose={() => setOverlay('none')} label={locale === 'zh-CN' ? '技能库' : 'Skill library'} width="max-w-6xl">
-        {overlay === 'skills' && <SkillLibrary sid={activeSid} projectName={projects.find(project => project.id === activeSid)?.display_name} initialSelection={skillSelection} initialScope={skillScope} />}
-      </Modal>
-      <Modal open={overlay === 'wiki'} onClose={() => setOverlay('none')} label={locale === 'zh-CN' ? '知识库' : 'Knowledge base'} width="max-w-6xl">
-        {overlay === 'wiki' && <WikiLibrary sid={activeSid} projectName={projects.find(project => project.id === activeSid)?.display_name} projectNames={Object.fromEntries(projects.flatMap(project => project.display_name ? [[project.id, project.display_name] as const] : []))} initialSelection={wikiSelection} />}
-      </Modal>
-      <Modal open={overlay === 'reading'} onClose={() => setOverlay('none')} label={locale === 'zh-CN' ? '任务说明与依据' : 'Task explanation and evidence'}>
-        <ModalHeader title={locale === 'zh-CN' ? '任务说明与依据' : 'Task explanation and evidence'} />
-        {overlay === 'reading' && snap && missionView?.mission.id && activeSid ? <>
-          {readerPreview() === 'question-foundation' ? <QuestionFoundation sid={activeSid} objective={snap.session.objective} readOnly={kiosk} onOpenArtifact={setArtifactPath} /> : null}
-          <ResearchBrief key={activeSid} sid={activeSid} snapshot={snap} view={missionView} active readOnly={kiosk} onOpenArtifact={setArtifactPath}
-            onAsk={draft => { setComposerDraft(previous => previous.trim() ? `${previous}\n\n${draft}` : draft); setComposerFocus(value => value + 1); setOverlay('none'); }} />
-          <div className="px-4 pb-4"><ProgressQuestionHistoryButton /></div>
-        </> : <p className="px-6 pb-6 text-sm text-ink-dim">{locale === 'zh-CN' ? '开始任务后，可以在这里查看说明和依据。' : 'Task explanations and evidence appear here once work begins.'}</p>}
+      <ProjectTrash open={trashOpen} onClose={() => setTrashOpen(false)} onRestored={async (sid) => {
+        await projectsQ.refetch({ throwOnError: true });
+        selectProject(sid);
+        setSidebarOpen(false);
+        notify('success', t('project.restored'));
+      }} />
+      <HistorySearch open={searchOpen} onClose={() => setSearchOpen(false)} onChoose={result => {
+        setSearchTarget(result); selectProject(result.sid);
+        setWorkspaceView('activity'); setMobileView('activity'); setSidebarOpen(false);
+      }} />
+      {activeSid && editor && <ArtifactEditor key={`${activeSid}:${editor.path}:${editor.version ?? ''}`} sid={activeSid}
+        path={editor.path} initialVersion={editor.version} onClose={() => setEditor(null)}
+        onRequest={text => { if (composeContext(text)) setEditor(null); }} />}
+      <Modal open={overlay === 'learning'} onClose={() => setOverlay('none')} label={locale === 'zh-CN' ? '技能库' : 'Skill library'} width="max-w-6xl">
+        {overlay === 'learning' && <LearningLibrary sid={activeSid} initialScope={learningScope}
+          onUse={kiosk ? undefined : useMaterial} />}
       </Modal>
       <CommandPalette open={overlay === 'palette'} onClose={() => setOverlay('none')} items={paletteItems} />
-      <VerticalStore open={overlay === 'verticals'} onClose={() => setOverlay('none')} />
       <KeybindingHelp open={overlay === 'help'} onClose={() => setOverlay('none')} />
-      {activeSid && <DoctorModal sid={activeSid} open={overlay === 'doctor'} onClose={() => setOverlay('none')} />}
       {activeSid && (
         <ConfigModal
           sid={activeSid}
+          notifications={notifications}
+          themeMode={themeMode}
+          onCycleTheme={cycleTheme}
           open={overlay === 'config'}
           onClose={() => setOverlay('none')}
         />
       )}
-      {activeSid && <IdentityModal sid={activeSid} open={overlay === 'identity'} onClose={() => setOverlay('none')} />}
-      {activeSid && <TranscriptModal sid={activeSid} open={overlay === 'transcript'} onClose={() => setOverlay('none')} />}
       {activeSid && snap ? (
         <ProjectInspectorModal
           open={overlay === 'inspector'}
           snap={snap}
-          journal={journalQ.data ?? []}
-          busy={actions.disposeBacklog.isPending || actions.stopBacklog.isPending}
           onClose={() => setOverlay('none')}
-          onDispose={requestDispose}
-          onStop={requestStopIteration}
           onInspect={setTaskItemId}
         />
       ) : null}
-      {activeSid && snap ? (
-        <OperationsModal
-          open={overlay === 'operations'}
-          onOpenSkills={() => openSkillLibrary(undefined, 'global')}
-          sid={activeSid}
-          snap={snap}
-          onClose={() => setOverlay('none')}
-          onChanged={() => {
-            void snapQ.refetch();
-            void projectsQ.refetch();
-          }}
-          onRestored={async (restoredSid) => {
-            await projectsQ.refetch();
-            selectProject(restoredSid);
-          }}
-        />
-      ) : null}
       <ArtifactModal sid={activeSid} path={artifactPath} artifacts={artifactsQ.data ?? []}
-        reviewActivity={activeSid === loadedSid ? reviewActivity : undefined}
+        onRevise={kiosk ? undefined : reviseArtifact}
+        onEdit={onEditArtifact}
         onSelectPath={setArtifactPath}
         onClose={() => setArtifactPath(null)} />
-      <TaskDetailModal
-        sid={activeSid}
-        itemId={taskItemId}
-        onClose={() => setTaskItemId(null)}
-        onDone={(id) => requestDispose(id, 'done')}
-        onSkip={(id) => requestDispose(id, 'rm')}
-        onStop={requestStopIteration}
-        busy={actions.disposeBacklog.isPending || actions.stopBacklog.isPending}
-        readOnly={kiosk}
-      />
-      <PendingReplyDialog
-        reply={pendingReply}
-        open={pendingReplyOpen}
-        busy={pendingReplyBusy}
-        error={pendingReplyError}
-        onClose={() => setPendingReplyOpen(false)}
-        onSubmit={answerPendingReply}
-      />
+      <TaskDetailModal sid={activeSid} itemId={taskItemId} onClose={() => setTaskItemId(null)} onOpenArtifact={setArtifactPath} />
       {manageTargetSid ? (
         <DaemonManageModal
           open={daemonManageOpen}
+          feedback={daemonManageOpen ? <ActionNotice notice={notice} onClose={dismissNotice} /> : null}
           sid={manageTargetSid}
           name={manageSnapQ.data?.session.display_name
             || projects.find((project) => project.id === manageTargetSid)?.display_name
@@ -1364,15 +1184,13 @@ export default function App() {
             || ''}
           alive={manageSnapQ.data?.daemon.alive
             ?? Boolean(projects.find((project) => project.id === manageTargetSid)?.daemon_alive)}
-          controlAvailable={manageSnapQ.data?.daemon.control_available !== false}
+          snapshot={manageSnapQ.data}
           busy={daemonBusy}
           onClose={() => {
             setDaemonManageOpen(false);
             setManageTargetSid(null);
           }}
           onRename={manageRenameProject}
-          onStart={manageStartDaemon}
-          onStop={manageStopDaemon}
           onDelete={async () => {
             const deletedSid = manageTargetSid;
             const deleted = await manageDeleteProject();
@@ -1381,13 +1199,13 @@ export default function App() {
           }}
         />
       ) : null}
-      <ActionNotice notice={notice} onClose={dismissNotice} />
-      {snap && !kiosk ? (
+      {showProject && !kiosk ? (
         <MobileTabBar
           active={mobileView === 'preview' ? 'preview' : workspaceView}
           sidebarOpen={sidebarOpen}
           onSelect={(tab) => {
             if (tab === 'preview') {
+              setPreviewPathRequest(current => ({ path: FILES_PATH, token: current.token + 1 }));
               setMobileView('preview');
               return;
             }
@@ -1395,11 +1213,9 @@ export default function App() {
             setWorkspaceView(tab);
           }}
           onOpenSessions={() => setSidebarOpen(true)}
-          onRead={() => setOverlay('reading')}
-          onOpenSkills={() => openSkillLibrary()}
         />
       ) : null}
     </WorkspaceShell>
-    </ProgressQuestionsProvider>
+    </DraftUploadContext.Provider>
   );
 }

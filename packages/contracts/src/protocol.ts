@@ -2,18 +2,10 @@ import type { Snapshot } from './models.js';
 import type { ApiMeta } from './api.js';
 import { API_SERVICE, API_PROTOCOL, SNAPSHOT_SCHEMA_VERSION, REQUIRED_API_CAPABILITIES } from './apiProtocol.generated.js';
 
-export const RELEASE_ARTIFACT_DRIFT_WARNING = 'python -m argus.release_tools.build_release';
-
 export interface ApiCompatibility {
   compatible: boolean;
   reason: string;
-  warning?: string;
   meta?: ApiMeta;
-}
-
-export interface ApiRuntimeExpectation {
-  releaseId: string;
-  sourceDigest?: string;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -29,15 +21,11 @@ function number(value: unknown): number | null {
 }
 
 export function describeApiRuntime(meta: ApiMeta): string {
-  const mismatch = meta.runtime.source_root_matches_config === false
-    ? '; loaded code differs from the configured installation'
-    : '';
-  return `Argus backend is running (pid ${meta.runtime.pid})${mismatch}`;
+  return `Argus backend is running (pid ${meta.runtime.pid})`;
 }
 
 export function inspectApiMeta(
   value: unknown,
-  expected?: ApiRuntimeExpectation,
 ): ApiCompatibility {
   const root = object(value);
   const protocol = object(root?.protocol);
@@ -54,7 +42,6 @@ export function inspectApiMeta(
     typeof runtime.source_root !== 'string'
     || number(runtime.pid) === null
     || typeof runtime.package_version !== 'string'
-    || typeof runtime.release_id !== 'string'
   ) {
     return { compatible: false, reason: 'malformed /api/meta runtime identity' };
   }
@@ -87,57 +74,16 @@ export function inspectApiMeta(
   if (missing.length > 0) {
     return { compatible: false, reason: `missing capabilities: ${missing.join(', ')}`, meta };
   }
-  if (runtime.source_root_matches_config === false) {
-    return {
-      compatible: false,
-      reason: 'backend is running from a different installation than configured',
-      meta,
-    };
-  }
-  if (expected && runtime.release_id !== expected.releaseId) {
-    return {
-      compatible: false,
-      reason: 'backend and client installations are out of sync; restart or reinstall Argus',
-      meta,
-    };
-  }
-  if (expected?.sourceDigest) {
-    if (typeof runtime.runtime_source_digest !== 'string' || !runtime.runtime_source_digest) {
-      return {
-        compatible: false,
-        reason: 'backend cannot verify this local installation; restart it from the current checkout',
-        meta,
-      };
-    }
-    if (runtime.runtime_source_digest !== expected.sourceDigest) {
-      return {
-        compatible: false,
-        reason: 'backend is running code from a different local installation; restart it',
-        meta,
-      };
-    }
-  }
-  // A live source digest is a release-integrity signal, not a wire-contract
-  // version. Editable checkouts keep the last generated release_id while source
-  // changes, so drift cannot prove incompatibility. The versioned protocol,
-  // snapshot schema, and capabilities above remain the compatibility authority;
-  // keep drift visible so operators still know to rebuild before release.
-  const warning = runtime.release_matches_source === false
-    ? RELEASE_ARTIFACT_DRIFT_WARNING
-    : undefined;
-  return { compatible: true, reason: '', ...(warning ? { warning } : {}), meta };
+  return { compatible: true, reason: '', meta };
 }
 
 export function requireCompatibleApiMeta(
   value: unknown,
-  expected?: ApiRuntimeExpectation,
-  onWarning?: (warning: string) => void,
 ): ApiMeta {
-  const result = inspectApiMeta(value, expected);
+  const result = inspectApiMeta(value);
   if (!result.compatible || !result.meta) {
     throw new Error(`incompatible Argus API: ${result.reason}`);
   }
-  if (result.warning) onWarning?.(result.warning);
   return result.meta;
 }
 
@@ -150,35 +96,14 @@ export function requireSnapshotContract(value: unknown): Snapshot {
     );
   }
   if (!daemon) throw new Error('invalid snapshot: daemon section is missing');
-  const requiredDaemonFields = [
-    'global_daily_cap_usd',
-    'read_status',
-    'read_error',
-    'protocol_compatible',
-    'protocol_error',
-  ];
-  const missingDaemon = requiredDaemonFields.filter((field) => !Object.hasOwn(daemon, field));
-  if (missingDaemon.length > 0) {
-    throw new Error(`invalid snapshot: daemon fields missing: ${missingDaemon.join(', ')}`);
-  }
   const requiredSnapshotFields = [
     'spend_usd',
     'spend_status',
     'usage_summary',
-    'request_usage',
-    'cost_control',
-    'daemon_commands',
-    'observability',
-    'mission_view',
-    'partial',
-    'diagnostics',
   ];
   const missingSnapshot = requiredSnapshotFields.filter((field) => !Object.hasOwn(snapshot, field));
   if (missingSnapshot.length > 0) {
     throw new Error(`invalid snapshot: fields missing: ${missingSnapshot.join(', ')}`);
-  }
-  if (!Array.isArray(snapshot.diagnostics)) {
-    throw new Error('invalid snapshot: diagnostics must be an array');
   }
   return value as Snapshot;
 }

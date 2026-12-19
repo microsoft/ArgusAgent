@@ -1,5 +1,7 @@
 import { expect, test, type FrameLocator, type Page } from '@playwright/test';
-import { startSessionFixture, deferred, REPORT_PATH } from './session-context-fixture.mjs';
+import { readFileSync } from 'node:fs';
+import { inspectApiMeta } from '../../frontend/core/src/protocol';
+import { startSessionFixture, deferred, FIXTURE_AUTH, REPORT_PATH } from './session-context-fixture.mjs';
 
 type Fixture = Awaited<ReturnType<typeof startSessionFixture>>;
 let fixture: Fixture;
@@ -21,7 +23,7 @@ async function open(page: Page, sid = 's-B') {
     window.fixtureNotifications = [];
     export const desktopBridge = new Proxy({
       getStatus: async () => ({ state: 'ready', message: 'Synthetic ready' }),
-      getSetup: async () => ({ complete: true, trialMode: false, host: '127.0.0.1', port: 8799, runnerKind: 'copilot', runnerConfigured: true,
+      getSetup: async () => ({ complete: true, port: 8799, runnerKind: 'copilot', runnerConfigured: true,
         runnerBins: {}, detectedRunners: {}, piConfiguration: { configDir: '' }, releaseIdentity: {}, runtimeIdentity: {} }),
       isWindowVisible: async () => true,
       getAppearance: async () => ({ theme: 'light', resolvedTheme: 'light' }),
@@ -61,6 +63,34 @@ test.afterEach(async ({}, info) => {
   expect(outside).toEqual([]);
   expect(fixture.state.unexpected).toEqual([]);
   expect(errors).toEqual([]);
+});
+
+test('snapshot fixtures use schema 8 without retired snapshot or daemon fields', async () => {
+  const meta = await fetch(`${fixture.origin}/api/meta`, {
+    headers: { Authorization: `Bearer ${FIXTURE_AUTH}` },
+  }).then(response => response.json());
+  expect(inspectApiMeta(meta).compatible).toBe(true);
+  expect(meta.runtime.package_version).toBe(JSON.parse(
+    readFileSync(new URL('../../packages/core/package.json', import.meta.url), 'utf8'),
+  ).version);
+  expect(Object.keys(meta.runtime).sort()).toEqual(['package_version', 'source_root', 'pid', 'executable', 'started_at'].sort());
+  for (const sid of ['s-A', 's-B']) {
+    const response = await fetch(`${fixture.origin}/api/projects/${sid}/snapshot`, {
+      headers: { Authorization: `Bearer ${FIXTURE_AUTH}` },
+    });
+    expect(response.status).toBe(200);
+    const snapshot = await response.json();
+    expect(snapshot.schema_version).toBe(8);
+    for (const field of ['recent_events', 'daemon_commands', 'observability', 'mission_view', 'partial', 'diagnostics',
+      'global_spend_usd', 'global_spend_status', 'global_usage_summary', 'daemon_admission', 'continuous', 'storage',
+      'request_usage', 'cost_control']) {
+      expect(Object.hasOwn(snapshot, field), field).toBe(false);
+    }
+    for (const field of ['read_status', 'read_error', 'protocol_compatible', 'protocol_error',
+      'liveness_source', 'heartbeat_age_seconds', 'health', 'mission_width', 'protocol', 'capabilities', 'runtime', 'global_daily_cap_usd']) {
+      expect(Object.hasOwn(snapshot.daemon, field), field).toBe(false);
+    }
+  }
 });
 
 test('A1: A/B drafts and File attachments are isolated, while map and activity share the same draft', async ({ page }) => {
@@ -143,9 +173,9 @@ test('A1: late rewrites stay with their original sid and do not replace a newer 
   await select('A'); await expect(input()).toHaveValue('same text');
 });
 
-test('A1: stopping an old upload preserves a newly attached same-named File and keeps cancellation request identity', async ({ page }) => {
+test('A1: stopping an old upload preserves a newly attached same-named File', async ({ page }) => {
   const gate = deferred(); fixture.state.delays.set('s-A:/attachments', gate.promise);
-  for (const endpoint of ['/attachments', '/message/cancel', '/message/stream']) fixture.state.allowWrites.add(`s-A:${endpoint}`);
+  for (const endpoint of ['/attachments', '/message/stream']) fixture.state.allowWrites.add(`s-A:${endpoint}`);
   fixture.state.streamMode = 'done';
   await open(page, 's-A');
   await input().fill('old draft');
@@ -153,8 +183,9 @@ test('A1: stopping an old upload preserves a newly attached same-named File and 
   await files.setInputFiles({ name: 'report.md', mimeType: 'text/markdown', buffer: Buffer.from('old A attachment') });
   await input().press('Enter');
   await expect.poll(() => writes().length).toBe(1);
-  await frame.locator('.conversation-composer .map-send.is-pending').click();
-  await expect.poll(() => writes().filter((row: { endpoint: string }) => row.endpoint === '/message/cancel').length).toBe(1);
+  await frame.locator('[data-stop-work]').first().click();
+  await frame.locator('[data-stop-confirm]').click();
+  expect(writes().map((row: { endpoint: string }) => row.endpoint)).toEqual(['/attachments']);
   // The existing composer forbids new attachments while its local upload
   // submit is still unwinding. Remount via ordinary selection, then attach a
   // genuinely new File while the previous operation's response is still held.
@@ -168,10 +199,7 @@ test('A1: stopping an old upload preserves a newly attached same-named File and 
   await input().press('Enter');
   await expect.poll(() => writes().filter((row: { endpoint: string }) => row.endpoint === '/message/stream').length).toBe(1);
   expect(writes().filter((row: { endpoint: string }) => row.endpoint === '/attachments').at(-1).files).toEqual([{ name: 'report.md', text: 'replacement A attachment' }]);
-  const cancel = writes().find((row: { endpoint: string }) => row.endpoint === '/message/cancel');
   const send = writes().find((row: { endpoint: string }) => row.endpoint === '/message/stream');
-  expect(cancel.body.request_id).toMatch(/^[A-Za-z0-9_-]{1,128}$/);
-  expect(send.body.request_id).not.toBe(cancel.body.request_id);
   expect(send.body.text).toBe('new draft');
 });
 

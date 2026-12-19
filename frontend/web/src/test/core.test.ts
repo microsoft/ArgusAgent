@@ -4,52 +4,27 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import fs from 'node:fs';
 import path from 'node:path';
-import * as sharedCore from '../../../core/src';
+import { missionOutcomePresentation } from '../../../core/src/missionOutcome';
+import { defaultProject, filterProjects, reconcileProjectSelection, resolveProjectSelection } from '../../../core/src/projects';
+import { eventKey, eventMatchesView } from '../../../core/src/events';
+import { responseError } from '../../../core/src/http';
+import { visibleBacklogItems } from '../../../core/src/backlog';
+import { formatBytes, shortcut, uptime } from '../lib/format';
+import { filterPaletteItems, type PaletteItem } from '../components/CommandPalette';
 import {
-  activeGuardianAlert,
-  authoritativeSpend,
-  computeSpend,
-  defaultProject,
-  reconcileProjectSelection,
-  deriveMissionView,
-  displayObjective,
-  projectMissionView,
-  EVENT_TYPES,
-  eventKey,
-  eventMatchesView,
-  filterProjects,
-  canonicalEventType,
-  resolveProjectSelection,
-  responseError,
-  visibleBacklogItems,
-} from '../../../core/src';
-import { COMMANDS } from '../../../core/src/commands';
-import { formatBytes } from '../lib/format';
-import { finishManagerMessage, managerMessageError } from '../lib/messageResult';
-import { filterPaletteItems, commandPaletteRows, type PaletteItem } from '../components/CommandPalette';
-import type { UsageRecordedEvent } from '../../../core/src/eventPayloads.generated';
-import {
-  selectPreferredLiveArtifact,
   selectPreferredPreviewArtifact,
   selectPreviewArtifacts,
-  selectLiveMissionStatus,
-  defaultPreviewPath,
-  liveProgressSummary,
-  LIVE_PROGRESS_PATH,
 } from '../components/ResearchCanvas';
-import { emptyMissionView } from '../../../core/src/missionView';
 import { MarkdownContent } from '../components/MarkdownContent';
-import { PendingReplyDialog } from '../components/PendingReplyDialog';
 import { Sidebar } from '../components/Sidebar';
 import { BackendHandshake } from '../components/BackendHandshake';
-import { motionDistance, motionDuration, motionQueries } from '../lib/motion';
 import { activeProviderRequest } from '../components/EventStream';
 import { HtmlPreview } from '../components/HtmlPreview';
 import { formatStructuredData, parseDelimited } from '../components/DataPreview';
 import { Button } from '../components/primitives';
 import { ArgusMark, Wordmark } from '../components/Wordmark';
-import { ConnectionProblemBanner, pairingTokenFromInput, temporaryPairingLinkFromInput } from '../components/ConnectionProblemBanner';
-import { LocalArgusUnavailableError, PairingRequiredError } from '../api';
+import { ConnectionProblemBanner, pairingTokenFromInput } from '../components/ConnectionProblemBanner';
+import { LocalArgusUnavailableError, PairingRequiredError, pairWithToken } from '../api';
 import { isMarkdownArtifact } from '../lib/artifactPresentation';
 
 let queryClient: QueryClient;
@@ -58,18 +33,17 @@ beforeEach(() => {
 });
 afterEach(() => queryClient.clear());
 
-const typedUsageEvent: UsageRecordedEvent = {
-  type: 'usage.recorded',
-  payload_schema_version: 2,
-  call_id: 'call-1',
-  schema_version: 2,
-  provider: 'codex',
-  status: 'completed',
-  usage: {},
-  pricing: {},
-};
-
 describe('shared frontend core', () => {
+  it('says durations and shortcuts in the reader\'s words and on their platform', () => {
+    expect(uptime(4 * 3600 + 12 * 60, 'zh-CN')).toBe('4 小时 12 分钟');
+    expect(uptime(9 * 60)).toBe('9m');
+    vi.stubGlobal('navigator', { platform: 'Linux x86_64' });
+    expect(shortcut('K')).toBe('Ctrl+K');
+    vi.stubGlobal('navigator', { platform: 'MacIntel' });
+    expect(shortcut('K')).toBe('⌘K');
+    vi.unstubAllGlobals();
+  });
+
   it('renders Markdown by kind, MIME type, or filename', () => {
     expect(isMarkdownArtifact({ kind: 'markdown', name: 'report.bin' })).toBe(true);
     expect(isMarkdownArtifact({ kind: 'text', mime: 'text/markdown; charset=utf-8', name: 'report.txt' })).toBe(true);
@@ -85,9 +59,11 @@ describe('shared frontend core', () => {
     }));
 
     expect(html).toContain('role="alert"');
-    expect(html).toContain('not paired with Argus');
-    expect(html).toContain('valid pairing link for this Argus site');
-    expect(html).toContain('Pair again');
+    expect(html).toContain('Open Argus from your terminal link');
+    expect(html).toContain('link printed by argus in your terminal');
+    // The paste box accepts the owner's terminal link or its token directly.
+    expect(html).toContain('id="pairing-link"');
+    expect(html).not.toContain('invited you');
   });
 
   it('accepts a fresh pairing token or extracts one from a pairing link', () => {
@@ -97,10 +73,24 @@ describe('shared frontend core', () => {
     expect(pairingTokenFromInput('http://127.0.0.1:8765/?token=fresh-link-token')).toBe('fresh-link-token');
     expect(pairingTokenFromInput('http://127.0.0.1:8765/')).toBe('');
     expect(pairingTokenFromInput('not a token')).toBe('');
-    const code = 'a'.repeat(32);
-    expect(temporaryPairingLinkFromInput(`http://127.0.0.1:8765/pair/${code}`)).toBe(`http://127.0.0.1:8765/pair/${code}`);
-    expect(temporaryPairingLinkFromInput(`https://other.example/pair/${code}`)).toBe('');
-    expect(temporaryPairingLinkFromInput('http://127.0.0.1:8765/')).toBe('');
+
+    vi.unstubAllGlobals();
+  });
+
+  it('opens the page with a pasted token only once the server takes it', async () => {
+    const replace = vi.fn();
+    vi.stubGlobal('window', { location: { href: 'http://127.0.0.1:8765/?x=1', replace } });
+    const meta = (authenticated: boolean) => vi.fn(async () => Response.json({ authentication: { required: true, authenticated } }));
+
+    vi.stubGlobal('fetch', meta(false));
+    expect(await pairWithToken('wrong')).toBe(false);
+    expect(replace).not.toHaveBeenCalled();
+
+    const fetch = meta(true);
+    vi.stubGlobal('fetch', fetch);
+    expect(await pairWithToken('right')).toBe(true);
+    expect(fetch).toHaveBeenCalledWith('/api/meta', { headers: { Authorization: 'Bearer right' } });
+    expect(String(replace.mock.calls[0]![0])).toBe('http://127.0.0.1:8765/?x=1&token=right');
 
     vi.unstubAllGlobals();
   });
@@ -112,7 +102,9 @@ describe('shared frontend core', () => {
     }));
 
     expect(html).toContain('local Argus service is unavailable');
-    expect(html).toContain('Argus Desktop running');
+    // A browser tab is not the desktop shell: no advice to keep a desktop app open.
+    expect(html).toContain('may be restarting');
+    expect(html).not.toContain('Argus Desktop running');
     expect(html).toContain('Retry');
   });
 
@@ -147,7 +139,8 @@ describe('shared frontend core', () => {
     expect(css).toContain('.glass-card');
     expect(css).toContain('.icon-control');
     expect(css).toContain('.compact-control');
-    expect(css).toContain('.send-control');
+    // The accent fill belongs to the send button only; no shared class paints other controls with it.
+    expect(css).not.toContain('.send-control');
     expect(css).toContain('.session-card');
     for (const selector of [
       '.ambient-canvas',
@@ -165,10 +158,10 @@ describe('shared frontend core', () => {
     expect(css).toContain('.role-log-group[data-open=\"true\"]');
   });
 
-  it('keeps light-theme blue info text at WCAG AA contrast', () => {
+  it('keeps light-theme faint text at WCAG AA contrast', () => {
     const css = fs.readFileSync(path.resolve('src/index.css'), 'utf8');
     const root = css.match(/:root\s*\{([\s\S]*?)\}/)?.[1] ?? '';
-    const channels = root.match(/--blue:\s*(\d+)\s+(\d+)\s+(\d+)/);
+    const channels = root.match(/--ink-faint:\s*(\d+)\s+(\d+)\s+(\d+)/);
     expect(channels).not.toBeNull();
     const relativeLuminance = (rgb: number[]) => {
       const linear = rgb.map((channel) => {
@@ -244,39 +237,6 @@ describe('shared frontend core', () => {
     ])).toEqual(next);
   });
 
-  it('uses the canonical event catalog and explicit legacy aliases', () => {
-    expect(EVENT_TYPES.USAGE_RECORDED).toBe('usage.recorded');
-    expect(typedUsageEvent.payload_schema_version).toBe(2);
-    expect(canonicalEventType('mission.started')).toBe(EVENT_TYPES.LIFE_MISSION_STARTED);
-    expect(canonicalEventType('research.custom.ready')).toBe('research.custom.ready');
-  });
-
-  it('renders operator questions in a dedicated direct-reply dialog', () => {
-    const html = renderToStaticMarkup(createElement(PendingReplyDialog, {
-      reply: {
-        id: 'decision-blocked-1',
-        item_id: 'blocked-1',
-        revision: 1,
-        status: 'pending',
-        title: 'Blocked task',
-        reason: 'Dataset access is required.',
-        question: 'Which dataset should the process use?',
-        evidence: [],
-        options: [{ id: 'custom', label: 'Choose dataset', description: 'Name the dataset.', requires_note: true }],
-        selected_option: '',
-        note: '',
-      },
-      open: true,
-      busy: false,
-      onClose: () => undefined,
-      onSubmit: () => undefined,
-    }));
-    expect(html).toContain('Decision required');
-    expect(html).toContain('Which dataset should the process use?');
-    expect(html).toContain('Choose dataset');
-    expect(html).toContain('Your answer applies to this task.');
-  });
-
   it('renders Settings and icon-only theme controls in the sidebar footer', () => {
     const props = {
       projects: [],
@@ -293,19 +253,19 @@ describe('shared frontend core', () => {
     };
     const light = renderToStaticMarkup(createElement(QueryClientProvider, { client: queryClient }, createElement(Sidebar, { ...props, themeMode: 'light' })));
     const dark = renderToStaticMarkup(createElement(QueryClientProvider, { client: queryClient }, createElement(Sidebar, { ...props, themeMode: 'dark' })));
-    expect(light).toContain('Settings');
-    expect(light).toContain('data-icon="gear"');
+    expect(light).toContain('aria-label="Open settings"');
+    expect(light).toContain('lucide-settings');
     expect(light).toContain('lucide-sun');
-    expect(light).toContain('switch to dark');
+    expect(light).toContain('aria-label="Switch to dark"');
     expect(dark).toContain('lucide-moon');
-    expect(dark).toContain('switch to light');
+    expect(dark).toContain('aria-label="Switch to light"');
     expect(`${light}${dark}`).not.toContain('system');
     expect(`${light}${dark}`).not.toContain('desktop');
     expect(light).not.toContain('>Runtime<');
     expect(light).not.toContain('>light<');
   });
 
-  it('renders a readable backend handshake before GSAP loads', () => {
+  it('renders a readable backend handshake', () => {
     const html = renderToStaticMarkup(createElement(BackendHandshake));
     expect(html).toContain('Getting Argus ready');
     expect(html).toContain('Service');
@@ -314,70 +274,12 @@ describe('shared frontend core', () => {
     expect(html).toContain('Reopening your workspace');
     expect(html).toContain('aria-label="Getting Argus ready"');
     expect(html).not.toContain('Protocol');
-    expect(motionQueries).toEqual({
-      all: '(min-width: 0px)',
-      reduceMotion: '(prefers-reduced-motion: reduce)',
-    });
-  });
-
-  it('keeps workbench motion bounded and accessible', () => {
-    expect(motionDuration.fast).toBeGreaterThanOrEqual(0.18);
-    expect(motionDuration.normal).toBeLessThanOrEqual(0.32);
-    expect(motionDistance.magnetic).toBeLessThanOrEqual(6);
-    expect(motionQueries.reduceMotion).toBe('(prefers-reduced-motion: reduce)');
-  });
-
-  it('surfaces persisted event validation failures instead of hiding them', () => {
-    expect(activeGuardianAlert([{
-      type: EVENT_TYPES.AGENT_IO_ERROR,
-      event_validation: {
-        status: 'invalid',
-        errors: ['missing required fields: error'],
-      },
-    }])).toEqual({
-      tone: 'warn',
-      kind: 'validation',
-      text: 'invalid event agent.io.error: missing required fields: error',
-    });
-  });
-
-  it('surfaces Manager error results instead of silently dropping the reply', () => {
-    expect(managerMessageError({
-      kind: 'error',
-      reply: 'could not enqueue: provider quota reached',
-    })).toBe('could not enqueue: provider quota reached');
-    expect(managerMessageError({ kind: 'error', reply: '' })).toBe(
-      'Manager could not handle this message.',
-    );
-    expect(managerMessageError({ kind: 'chat', reply: 'hello' })).toBeNull();
-  });
-
-  it('notifies and refetches for streaming and blocking Manager errors without dispatching', () => {
-    const dispatchTask = vi.fn();
-    const notifyError = vi.fn();
-    const refetchTranscript = vi.fn();
-    const complete = (result: Record<string, unknown>) => finishManagerMessage(
-      result,
-      { dispatchTask, notifyError, refetchTranscript },
-    );
-
-    const streamingOnDone = complete;
-    streamingOnDone({ kind: 'error', reply: 'stream dispatch failed' });
-    const blockingFallbackResult = { kind: 'error', reply: 'blocking dispatch failed' };
-    complete(blockingFallbackResult);
-
-    expect(dispatchTask).not.toHaveBeenCalled();
-    expect(notifyError.mock.calls).toEqual([
-      ['stream dispatch failed'],
-      ['blocking dispatch failed'],
-    ]);
-    expect(refetchTranscript).toHaveBeenCalledTimes(2);
   });
 
   it('selects live work first and gives replayed events one identity', () => {
     const rows = [
-      { id: 'new', label: 'new', objective: '', last_active: 20, daemon_alive: false, daemon_pid: null, uptime_seconds: null },
-      { id: 'live', label: 'Research', objective: '', last_active: 10, daemon_alive: true, daemon_pid: 1, uptime_seconds: 5 },
+      { workdir: '/work', id: 'new', label: 'new', last_active: 20, daemon_alive: false, daemon_pid: null, },
+      { workdir: '/work', id: 'live', label: 'Research', last_active: 10, daemon_alive: true, daemon_pid: 1, },
     ];
     expect(defaultProject(rows)?.id).toBe('live');
     const event = { type: 'life.mission.completed', ts: 10, status: 'done' };
@@ -386,21 +288,21 @@ describe('shared frontend core', () => {
 
   it('finds projects consistently by multiple fields and palette keywords', () => {
     const rows = [
-      { id: 's-kernel-42', label: 'AAAI Paper', objective: 'Reproduce flash attention benchmark', last_active: 2, daemon_alive: true, daemon_pid: 1, uptime_seconds: 3 },
-      { id: 's-vision-7', label: 'Vision notes', objective: 'Review VLM datasets', last_active: 1, daemon_alive: false, daemon_pid: null, uptime_seconds: null },
+      { workdir: '/work', id: 's-kernel-42', label: 'AAAI Paper', last_active: 2, daemon_alive: true, daemon_pid: 1, },
+      { workdir: '/work', id: 's-vision-7', label: 'Vision notes', last_active: 1, daemon_alive: false, daemon_pid: null, },
     ];
     expect(filterProjects(rows, 'aaai live').map((row) => row.id)).toEqual(['s-kernel-42']);
-    expect(filterProjects(rows, 'flash benchmark').map((row) => row.id)).toEqual(['s-kernel-42']);
+    expect(filterProjects(rows, 'aaai live').map((row) => row.id)).toEqual(['s-kernel-42']);
     expect(filterProjects(rows, 'vision stopped').map((row) => row.id)).toEqual(['s-vision-7']);
 
     const items: PaletteItem[] = rows.map((row) => ({
       id: row.id,
       label: row.label,
       group: 'Project',
-      keywords: `${row.id} ${row.objective}`,
+      keywords: `${row.id} ${row.label}`,
       run: () => {},
     }));
-    expect(filterPaletteItems(items, 'kernel benchmark').map((item) => item.id)).toEqual(['s-kernel-42']);
+    expect(filterPaletteItems(items, 'kernel aaai').map((item) => item.id)).toEqual(['s-kernel-42']);
     expect(resolveProjectSelection(rows, 's-kernel-42')).toEqual({
       id: 's-kernel-42', requested: 's-kernel-42', recovered: false,
     });
@@ -413,44 +315,24 @@ describe('shared frontend core', () => {
     });
   });
 
-  it('never auto-follows another operator session after initial selection', () => {
-    const current = {
-      id: 'mine', label: 'Mine', objective: '', last_active: 1,
-      daemon_alive: false, daemon_pid: null, uptime_seconds: null,
+  it('keeps the selection until removed and keeps an explicitly opened start page', () => {
+    const current = { workdir: '/work',
+      id: 'mine', label: 'Mine', last_active: 1,
+      daemon_alive: false, daemon_pid: null,
     };
-    const other = {
-      id: 'other', label: 'Other live session', objective: '', last_active: 2,
-      daemon_alive: true, daemon_pid: 42, uptime_seconds: 3,
+    const other = { workdir: '/work',
+      id: 'other', label: 'Other live session', last_active: 2,
+      daemon_alive: true, daemon_pid: 42,
     };
     expect(reconcileProjectSelection([current], null, false).id).toBe('mine');
     expect(reconcileProjectSelection([other, current], 'mine', true).id).toBe('mine');
-    expect(reconcileProjectSelection([other], 'mine', true).id).toBe('mine');
+    expect(reconcileProjectSelection([other], 'mine', true)).toEqual({ id: 'other', requested: 'mine', recovered: true });
+    expect(reconcileProjectSelection([], 'mine', true)).toEqual({ id: null, requested: 'mine', recovered: true });
     expect(reconcileProjectSelection([other], null, true).id).toBeNull();
   });
 
-  it('uses only the authoritative project ledger total', () => {
-    const spend = computeSpend([
-      { type: 'life.planner.verdict', cost_usd: 0.2 },
-      { type: 'life.mission.completed', cost_usd: 0.3 },
-    ]);
-    expect(spend.total).toBe(0);
-    expect(authoritativeSpend(spend, 0.8)).toBe(0.8);
-  });
-
-  it('distinguishes mission completion from daemon liveness', () => {
-    const view = deriveMissionView({
-      session: { id: 's', display_name: '', objective: '', last_active: 0, cwd: '' },
-      daemon: { alive: true, pid: 1, uptime_seconds: 1, backend: 'x', global_daily_cap_usd: 0 },
-      roles: [],
-      backlog: [],
-      recent_events: [],
-      continuous: { enabled: false, objective: 'CO2 paper', done_reason: 'done' },
-    });
-    expect(view).toMatchObject({ state: 'complete', objective: 'CO2 paper' });
-  });
-
   it('maps mission terminal outcomes truthfully across new and legacy fields', () => {
-    const present = (sharedCore as Record<string, unknown>).missionOutcomePresentation;
+    const present: unknown = missionOutcomePresentation;
     expect(typeof present).toBe('function');
     if (typeof present !== 'function') return;
 
@@ -501,16 +383,33 @@ describe('shared frontend core', () => {
       [
         // An unrecognised status is kept as a technical fact, never written into the sentence.
         { status: 'legacy_weird_status', success: false },
-        { outcomeClass: 'ended', kind: 'mission_ended', label: 'The task ended without a recorded outcome.', tone: 'info', missionStatus: 'ended', technical: 'legacy_weird_status' },
+        { outcomeClass: 'ended', kind: 'mission_ended', label: 'The task ended.', tone: 'info', missionStatus: 'ended', technical: 'legacy_weird_status' },
       ],
       [
-        // A paused task says why it paused and that it can resume; the raw status stays technical.
+        // A paused task says why it paused; the raw status stays technical.
         { status: 'paused_daemon_shutdown', success: false, stop_kind: 'backend_unavailable', resumable: true },
-        { outcomeClass: 'ended', kind: 'mission_paused', label: 'The task was paused before it finished because Argus was stopped; its progress is saved and it can be resumed.', tone: 'info', missionStatus: 'ended', technical: 'paused_daemon_shutdown' },
+        { outcomeClass: 'ended', kind: 'mission_paused', label: 'The task was paused because the Argus background service stopped or restarted; its progress is saved and it can be resumed.', tone: 'info', missionStatus: 'ended', technical: 'paused_daemon_shutdown' },
+      ],
+      [
+        // A `parked` status carries its reason; it reads like the `paused_*` status it replaces.
+        { status: 'parked', park_reason: 'daemon_shutdown', success: false },
+        { outcomeClass: 'ended', kind: 'mission_paused', label: 'The task was paused because the Argus background service stopped or restarted; its progress is saved and it can be resumed.', tone: 'info', missionStatus: 'ended', technical: 'parked' },
+      ],
+      [
+        { status: 'parked', park_reason: 'external_work', success: false },
+        { kind: 'mission_paused', label: 'The task was paused because work outside Argus had to finish first; its progress is saved and it can be resumed.' },
+      ],
+      [
+        { status: 'parked', park_reason: 'research_open', success: false },
+        { outcomeClass: 'incomplete', kind: 'mission_incomplete' },
+      ],
+      [
+        { status: 'parked', park_reason: 'infra', success: false },
+        { outcomeClass: 'blocked', kind: 'mission_blocked' },
       ],
       [
         { success: false },
-        { outcomeClass: 'ended', kind: 'mission_ended', label: 'The task ended without a recorded outcome.', tone: 'info', missionStatus: 'ended', technical: '' },
+        { outcomeClass: 'ended', kind: 'mission_ended', label: 'The task ended.', tone: 'info', missionStatus: 'ended', technical: '' },
       ],
     ] as const;
 
@@ -519,32 +418,7 @@ describe('shared frontend core', () => {
     }
   });
 
-  it('treats a fresh session with a lazy daemon as ready, not offline', () => {
-    const view = deriveMissionView({
-      session: { id: 's-fresh', display_name: '', objective: '', last_active: 0, cwd: '' },
-      daemon: { alive: false, pid: null, uptime_seconds: null, backend: null, global_daily_cap_usd: null },
-      roles: [],
-      backlog: [],
-      recent_events: [],
-      continuous: { enabled: false, objective: '', done_reason: '' },
-    });
-    expect(view).toMatchObject({ state: 'idle', stateLabel: 'ready' });
-  });
 
-  it('does not report armed work as active when the executor is absent', () => {
-    const snapshot = {
-      session: { id: 's', display_name: '', objective: '', last_active: 0, cwd: '' },
-      daemon: { alive: false, pid: null, uptime_seconds: null, backend: null, global_daily_cap_usd: null },
-      roles: [],
-      recent_events: [],
-      backlog: [],
-      continuous: { enabled: true, objective: 'Run the benchmark', done_reason: '' },
-    };
-    expect(deriveMissionView(snapshot)).toMatchObject({
-      state: 'waiting',
-      stateLabel: 'queued',
-    });
-  });
 
   it('formats artifact sizes for compact result metadata', () => {
     expect(formatBytes(0)).toBe('0 B');
@@ -560,7 +434,6 @@ describe('shared frontend core', () => {
     expect(css).toContain('scrollbar-gutter: stable');
     expect(html.match(/rel="preload"/g)).toHaveLength(2);
     expect(canvas).not.toContain('key={showLiveProgress');
-    expect(canvas).not.toContain('gsap.fromTo');
   });
 
   it('favicon uses monochrome Rounded 02 geometry', () => {
@@ -592,177 +465,25 @@ describe('shared frontend core', () => {
     expect(manifest).toContain('/icon-maskable-dark-512.png');
   });
 
-  it('lets the Manager choose the live canvas and prefers its rendered output', () => {
-    const artifacts = [
-      { path: 'paper/main.tex', name: 'main.tex', why: 'draft', exists: true, kind: 'text' as const, mime: 'text/plain', size: 10, mtime: 1, source: 'manager_live' as const },
-      { path: 'paper/main.pdf', name: 'main.pdf', why: 'rendered draft', exists: true, kind: 'pdf' as const, mime: 'application/pdf', size: 20, mtime: 2, source: 'manager_live' as const },
-      { path: 'review/private.pdf', name: 'private.pdf', why: 'review', exists: true, kind: 'pdf' as const, mime: 'application/pdf', size: 30, mtime: 3, source: 'reviewer_evidence' as const },
-    ];
 
-    expect(selectPreferredLiveArtifact(artifacts)?.path).toBe('paper/main.tex');
-    expect(selectPreferredLiveArtifact([{ ...artifacts[0], exists: false }])).toBeNull();
-    expect(selectPreferredLiveArtifact([{
-      ...artifacts[1],
-      source: 'research_registered' as const,
-    }])).toBeNull();
-    expect(selectPreferredLiveArtifact([artifacts[2]])).toBeNull();
-    expect(selectPreferredLiveArtifact([
-      { ...artifacts[0], exists: false },
-      artifacts[2],
-    ])).toBeNull();
-  });
-
-  it('falls back to an existing reviewed artifact when the live draft is pending', () => {
+  it('selects the returned live artifacts without an existence flag', () => {
     const artifacts = [
-      { path: 'FINAL_REPORT.md', name: 'FINAL_REPORT.md', why: 'live', exists: false, kind: 'markdown' as const, mime: 'text/markdown', size: 0, mtime: null, source: 'manager_live' as const },
-      { path: 'research/results.jsonl', name: 'results.jsonl', why: 'rows', exists: true, kind: 'json' as const, mime: 'application/json', size: 10, mtime: 1, source: 'reviewer_evidence' as const },
-      { path: 'paper/main.pdf', name: 'main.pdf', why: 'paper', exists: true, kind: 'pdf' as const, mime: 'application/pdf', size: 20, mtime: 2, source: 'reviewer_evidence' as const },
+      { path: 'FINAL_REPORT.md', name: 'FINAL_REPORT.md', kind: 'markdown' as const, mime: 'text/markdown', size: 0, mtime: null, source: 'manager_live' as const },
+      { path: 'research/results.jsonl', name: 'results.jsonl', kind: 'json' as const, mime: 'application/json', size: 10, mtime: 1, source: 'reviewer_evidence' as const },
+      { path: 'paper/main.pdf', name: 'main.pdf', kind: 'pdf' as const, mime: 'application/pdf', size: 20, mtime: 2, source: 'reviewer_evidence' as const },
     ];
     expect(selectPreviewArtifacts(artifacts).map((item) => item.path)).toEqual([
-      'paper/main.pdf', 'research/results.jsonl',
+      'paper/main.pdf', 'research/results.jsonl', 'FINAL_REPORT.md',
     ]);
     expect(selectPreferredPreviewArtifact(artifacts)?.path).toBe('paper/main.pdf');
   });
 
-  it('decodes transport escapes only for objective presentation', () => {
-    expect(displayObjective('\\*\\*问题\\*\\*: $n=2,3,\\\\dots$')).toBe(
-      '**问题**: $n=2,3,\\dots$',
-    );
-  });
 
-  it('presents an idle project without a fake zero-over-missing DAG', () => {
-    const summary = liveProgressSummary(emptyMissionView());
-    expect(summary).toEqual({
-      title: 'Ready for a new mission',
-      dagProgress: 'Not planned',
-    });
-  });
 
-  it('lets Manager selection own the default and falls back to live progress', () => {
-    const view = emptyMissionView();
-    const artifacts = [{ path: '.argus/live/status.md', name: 'status.md', why: 'checkpoint', exists: true, kind: 'markdown' as const, mime: 'text/markdown', size: 20, mtime: 1, source: 'manager_live' as const }];
 
-    expect(defaultPreviewPath(view, artifacts)).toBe('.argus/live/status.md');
-    expect(defaultPreviewPath(view, [])).toBe(LIVE_PROGRESS_PATH);
-    expect(defaultPreviewPath(null, artifacts)).toBe('.argus/live/status.md');
-  });
 
-  it('shows the current runtime role above a stale Manager checkpoint', () => {
-    const view = emptyMissionView();
-    view.active_role = 'reviewer';
-    Object.assign(view.roles.find((role) => role.role === 'reviewer')!, {
-      status: 'active',
-      label: 'Reporting progress',
-    });
 
-    const status = selectLiveMissionStatus(view, [{
-      type: 'engineer.progress',
-      agent_layer: 'reviewer',
-      kind: 'agent_message',
-      text: '正在独立核对证明与证书。',
-      ts: 10,
-    }]);
 
-    expect(status).toEqual({
-      role: 'reviewer',
-      roleLabel: 'Reviewer',
-      label: 'Reporting progress',
-      detail: '正在独立核对证明与证书。',
-    });
-  });
-
-  it('keeps campaign elapsed stable when the active DAG node changes', () => {
-    const now = vi.spyOn(Date, 'now').mockReturnValue(130_000);
-    const view = emptyMissionView();
-    view.mission.started_at = 100;
-    const snapshot = {
-      session: { id: 's', display_name: '', objective: '', created: 10, last_active: 0, cwd: '' },
-      daemon: { alive: true, pid: 1, uptime_seconds: 1, backend: 'x', global_daily_cap_usd: 3 },
-      roles: [],
-      backlog: [{ id: 'solve', title: 'Solve', objective: '', status: 'running', priority: 100, iterate: true, pending_question: '', started_ts: 100, finished_ts: null, deps: [], iteration_max_cycles: 1, iteration_cycles_done: 0 }],
-      recent_events: [],
-      continuous: { enabled: true, objective: 'Solve the problem' },
-      mission_view: view,
-    };
-
-    const result = projectMissionView(snapshot, [], []);
-
-    expect(result.mission.elapsed_seconds).toBe(30);
-    expect(result.mission.campaign_elapsed_seconds).toBe(120);
-    now.mockRestore();
-  });
-
-  it('recovers a historical full handoff even when the snapshot is newer', () => {
-    const view = emptyMissionView();
-    view.mission.id = 'task-long';
-    view.mission.title = 'Write report';
-    view.mission.summary = 'Compact summary ending early';
-    view.mission.status = 'complete';
-    view.last_event_ts = 10;
-    const snapshot = {
-      session: { id: 's', display_name: '', objective: '', created: 1, last_active: 0, cwd: '' },
-      daemon: { alive: true, pid: 1, uptime_seconds: 1, backend: 'x', global_daily_cap_usd: 3 },
-      roles: [],
-      backlog: [],
-      recent_events: [],
-      continuous: { enabled: false, objective: '' },
-      mission_view: view,
-    };
-    const supersededDraft = '# Superseded draft\n\n' + 'obsolete detail\n'.repeat(400);
-    const fullOutput = '# Complete report\n\n' + 'final detail\n'.repeat(100);
-
-    const result = projectMissionView(snapshot, [
-      { type: 'life.mission.started', ts: 1, item_id: 'task-long' },
-      {
-        type: 'engineer.progress',
-        ts: 2,
-        agent_layer: 'engineer',
-        kind: 'agent_message',
-        text: supersededDraft,
-      },
-      {
-        type: 'engineer.progress',
-        ts: 3,
-        agent_layer: 'engineer',
-        kind: 'agent_message',
-        final_delivery: true,
-        text: `${fullOutput}\nMILESTONE_STATUS=done\nOPERATOR_QUESTION=none`,
-      },
-      { type: 'life.mission.completed', ts: 4, item_id: 'task-long' },
-    ], []);
-
-    expect(result.mission.summary).toBe('Compact summary ending early');
-    expect(result.mission.final_output).toBe(fullOutput.trim());
-  });
-
-  it('does not recover output without a matching mission start boundary', () => {
-    const view = emptyMissionView();
-    view.mission.id = 'task-long';
-    view.mission.status = 'complete';
-    view.last_event_ts = 10;
-    const snapshot = {
-      session: { id: 's', display_name: '', objective: '', created: 1, last_active: 0, cwd: '' },
-      daemon: { alive: true, pid: 1, uptime_seconds: 1, backend: 'x', global_daily_cap_usd: 3 },
-      roles: [],
-      backlog: [],
-      recent_events: [],
-      continuous: { enabled: false, objective: '' },
-      mission_view: view,
-    };
-
-    const result = projectMissionView(snapshot, [
-      {
-        type: 'engineer.progress',
-        ts: 1,
-        agent_layer: 'engineer',
-        kind: 'agent_message',
-        text: 'Output from a different mission',
-      },
-      { type: 'life.mission.completed', ts: 2, item_id: 'task-long' },
-    ], []);
-
-    expect(result.mission.final_output).toBe('');
-  });
 
   it('renders conversation Markdown without executing raw HTML', () => {
     const html = renderToStaticMarkup(
@@ -837,7 +558,7 @@ describe('shared frontend core', () => {
     expect(error.message).not.toContain('[object Object]');
   });
 
-  it('shares feed filters and backlog lifecycle semantics with Ink', () => {
+  it('uses feed filters and backlog lifecycle semantics', () => {
     const alert = { type: 'life.lifecycle.block', reason: 'needs credentials', operator_alert: true };
     expect(eventMatchesView(alert, { tone: 'err', text: 'blocked — needs you' }, 'attention')).toBe(true);
     expect(eventMatchesView(alert, { tone: 'err', text: 'blocked — needs you' }, 'messages')).toBe(false);
@@ -850,12 +571,11 @@ describe('shared frontend core', () => {
     expect(visibleBacklogItems(items, true).map((item) => item.id)).toEqual(['done']);
   });
 
-  it('builds one palette row for every shared slash command', () => {
-    const rows = commandPaletteRows(COMMANDS, vi.fn(), vi.fn());
-    // One row per command — asserting the relationship rather than a literal
-    // count, so adding a command does not fail a test about mapping.
-    expect(rows).toHaveLength(COMMANDS.length);
-    expect(rows.map((row) => row.hint)).toContain('/status');
-    expect(rows.map((row) => row.hint)).toContain('/quit');
-  });
+
+});
+
+it('preserves literal quotes and blank cells in tab-separated documents', () => {
+  for (const newline of ['\n', '\r\n', '\r']) expect(parseDelimited(`run\tchange\tparent${newline}r1\tSay "hello"\t${newline}`, '\t')).toEqual([
+    ['run', 'change', 'parent'], ['r1', 'Say "hello"', ''],
+  ]);
 });

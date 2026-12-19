@@ -63,6 +63,9 @@ fn find_webview2_loader(target_arch: &str) -> Option<PathBuf> {
 }
 
 fn main() {
-    stage_webview2_loader();
-    tauri_build::build()
+    println!("cargo:rerun-if-env-changed=ARGUS_DESKTOP_PROFILE");
+    if env::var_os("CARGO_FEATURE_DEFAULT_HOST").is_some() {
+        stage_webview2_loader();
+        tauri_build::build();
+    }
 }

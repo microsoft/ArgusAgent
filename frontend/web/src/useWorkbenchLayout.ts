@@ -9,10 +9,9 @@ import { useWorkbenchTheme } from './useWorkbenchTheme';
 import { readLocalStorage, writeLocalStorage } from './lib/storage';
 import { preferredPreviewWidth, PREVIEW_DEFAULT_WIDTH, PREVIEW_MAX_WIDTH } from './lib/previewLayout';
 
-type WorkspaceView = 'mission' | 'activity' | 'workbench' | 'map';
-const WORKSPACE_VIEWS: readonly WorkspaceView[] = ['mission', 'activity', 'workbench', 'map'];
-// Start existing workspaces on the map once, then remember explicit choices.
-const WORKSPACE_VIEW_KEY = 'argus.workspace.view.v3';
+type WorkspaceView = 'activity' | 'workbench' | 'map';
+const WORKSPACE_VIEWS: readonly WorkspaceView[] = ['activity', 'workbench', 'map'];
+const MAP_FULL_KEY = 'argus.map.fullscreen.v1';
 
 function isWorkspaceView(value: string | null): value is WorkspaceView {
   return WORKSPACE_VIEWS.includes(value as WorkspaceView);
@@ -25,24 +24,20 @@ function storedBoolean(key: string, fallback: boolean): boolean {
 
 export function useWorkbenchLayout() {
   const params = new URLSearchParams(window.location.search);
-  const [kiosk, setKiosk] = useState(params.get('kiosk') === '1');
-  // Match the operator knob and TUI privacy default: reasoning is opt-in.
-  // Users can show it with Ctrl/⌘+O and the choice survives reloads.
-  const [showReasoning, setShowReasoning] = useState(
-    () => storedBoolean('argus.reasoning.visible.v1', false),
-  );
-  const [workspaceView, setWorkspaceViewState] = useState<WorkspaceView>(() => {
-    const requested = params.get('view');
-    if (isWorkspaceView(requested)) return requested;
-    const stored = readLocalStorage(WORKSPACE_VIEW_KEY);
-    return isWorkspaceView(stored) ? stored : 'map';
-  });
-  const setWorkspaceView = useCallback((view: WorkspaceView) => {
-    writeLocalStorage(WORKSPACE_VIEW_KEY, view);
-    setWorkspaceViewState(view);
-  }, []);
+  const kiosk = params.get('kiosk') === '1';
+  const project = params.get('project');
+  const requested = params.get('view');
+  const openingView = isWorkspaceView(requested) ? requested : 'activity';
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(openingView);
   const [mobileView, setMobileView] = useState<'activity' | 'preview'>('activity');
-  const [rightPanelOpen, setRightPanelOpen] = useState(() => storedBoolean('argus.preview.expanded.v6', false));
+  useEffect(() => {
+    setWorkspaceView(openingView);
+    setMobileView('activity');
+  }, [project, openingView]);
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  useEffect(() => setRightPanelOpen(false), [project]);
+  const [narrow, setNarrow] = useState(() => window.innerWidth < 1200);
+  const rightPanelVisible = mobileView === 'preview' || (!narrow && rightPanelOpen && workspaceView !== 'map');
   const [leftWidth, setLeftWidth] = useState(() => {
     const value = Number(readLocalStorage('argus.sidebar.width.v2') || 256);
     return Number.isFinite(value) ? Math.max(220, Math.min(400, value)) : 256;
@@ -53,20 +48,31 @@ export function useWorkbenchLayout() {
   });
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [leftPanelOpen, setLeftPanelOpen] = useState(() => storedBoolean('argus.sidebar.expanded.v4', true));
+  // The research map opens full-window: the project list folds to its rail and
+  // the map's own header, overview and legend step aside, so a person has the
+  // whole canvas to draw on. Their choice to unfold it is remembered here.
+  const [mapFull, setMapFullState] = useState(() => readLocalStorage(MAP_FULL_KEY) !== '0');
+  const setMapFull = useCallback((next: boolean) => {
+    setMapFullState(next);
+    writeLocalStorage(MAP_FULL_KEY, next ? '1' : '0');
+  }, []);
+  const mapImmersive = workspaceView === 'map' && mapFull && !kiosk;
+  // What the screen shows: full canvas folds the list without changing the
+  // person's own choice for the other views. All layout math reads this.
+  const sidebarShown = leftPanelOpen && !mapImmersive;
+  const toggleSidebar = useCallback(() => {
+    if (mapImmersive) { setMapFull(false); setLeftPanelOpen(true); }
+    else setLeftPanelOpen((value) => !value);
+  }, [mapImmersive, setMapFull]);
   const { themeMode, themeStyle, cycleTheme } = useWorkbenchTheme();
   const shellRef = useRef<HTMLDivElement>(null);
   const resizeFrameRef = useRef<number | null>(null);
 
   useEffect(() => {
     writeLocalStorage('argus.sidebar.expanded.v4', String(leftPanelOpen));
-    writeLocalStorage('argus.preview.expanded.v6', String(rightPanelOpen));
     writeLocalStorage('argus.sidebar.width.v2', String(leftWidth));
     writeLocalStorage('argus.preview.width.v2', String(rightWidth));
-  }, [leftPanelOpen, leftWidth, rightPanelOpen, rightWidth]);
-
-  useEffect(() => {
-    writeLocalStorage('argus.reasoning.visible.v1', String(showReasoning));
-  }, [showReasoning]);
+  }, [leftPanelOpen, leftWidth, rightWidth]);
 
   const openPreview = useCallback(() => {
     setRightPanelOpen(true);
@@ -74,11 +80,11 @@ export function useWorkbenchLayout() {
     const width = shellRef.current?.clientWidth ?? window.innerWidth;
     // Mobile already dedicates a full screen to reading. Desktop grows only
     // on an explicit open action, never on a background query refresh.
-    if (width >= 1024) {
-      const preferred = preferredPreviewWidth(width, leftWidth, leftPanelOpen);
+    if (width >= 1200) {
+      const preferred = preferredPreviewWidth(width, leftWidth, sidebarShown);
       setRightWidth((current) => Math.max(current, preferred));
     }
-  }, [leftPanelOpen, leftWidth]);
+  }, [sidebarShown, leftWidth]);
 
   const resizeSidebar = useCallback((
     side: 'left' | 'right',
@@ -98,7 +104,7 @@ export function useWorkbenchLayout() {
         const max = Math.max(220, Math.min(400, rect.width - occupiedRight - 360 - 8));
         pendingWidth = Math.max(220, Math.min(max, pointer.clientX - rect.left));
       } else {
-        const occupiedLeft = leftPanelOpen ? leftWidth + 8 : 56;
+        const occupiedLeft = sidebarShown ? leftWidth + 8 : 56;
         const max = Math.max(320, Math.min(PREVIEW_MAX_WIDTH, rect.width - occupiedLeft - 360 - 8));
         pendingWidth = Math.max(320, Math.min(max, rect.right - pointer.clientX));
       }
@@ -130,58 +136,59 @@ export function useWorkbenchLayout() {
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', stop, { once: true });
     window.addEventListener('pointercancel', stop, { once: true });
-  }, [leftPanelOpen, leftWidth, rightPanelOpen, rightWidth]);
+  }, [sidebarShown, leftWidth, rightPanelOpen, rightWidth]);
 
   useEffect(() => {
     const fit = () => {
-      if (window.innerWidth < 1024 || !shellRef.current) return;
+      setNarrow(window.innerWidth < 1200);
+      if (window.innerWidth < 1200 || !shellRef.current) return;
       const shellWidth = shellRef.current.clientWidth;
-      const left = leftPanelOpen ? leftWidth : 56;
+      const left = sidebarShown ? leftWidth : 56;
       const right = rightPanelOpen ? rightWidth : 0;
-      const handles = (leftPanelOpen ? 8 : 0) + (rightPanelOpen ? 8 : 0);
+      const handles = (sidebarShown ? 8 : 0) + (rightPanelOpen ? 8 : 0);
       const availableForSides = Math.max(540, shellWidth - 360 - handles);
       if (left + right <= availableForSides) return;
       let nextRight = rightPanelOpen
         ? Math.max(320, Math.min(rightWidth, availableForSides - left))
         : right;
-      const nextLeft = leftPanelOpen
+      const nextLeft = sidebarShown
         ? Math.max(220, Math.min(leftWidth, availableForSides - nextRight))
         : left;
       if (nextLeft + nextRight > availableForSides && rightPanelOpen) {
         nextRight = Math.max(320, availableForSides - nextLeft);
       }
-      if (leftPanelOpen) setLeftWidth(nextLeft);
+      if (sidebarShown) setLeftWidth(nextLeft);
       if (rightPanelOpen) setRightWidth(nextRight);
     };
     fit();
     window.addEventListener('resize', fit);
     return () => window.removeEventListener('resize', fit);
-  }, [leftPanelOpen, leftWidth, rightPanelOpen, rightWidth]);
+  }, [sidebarShown, leftWidth, rightPanelOpen, rightWidth]);
 
   return {
     cycleTheme,
     kiosk,
-    leftPanelOpen,
     leftWidth,
+    mapImmersive,
     mobileView,
     openPreview,
     resizeSidebar,
-    rightPanelOpen,
+    rightPanelVisible,
     rightWidth,
-    setKiosk,
-    setLeftPanelOpen,
     setLeftWidth,
+    // Presentation mode never folds into full canvas, so it offers no toggle.
+    setMapFull: kiosk ? undefined : setMapFull,
     setMobileView,
     setRightPanelOpen,
     setRightWidth,
-    setShowReasoning,
     setSidebarOpen,
     setWorkspaceView,
     shellRef,
-    showReasoning,
     sidebarOpen,
+    sidebarShown,
     themeMode,
     themeStyle,
+    toggleSidebar,
     workspaceView,
   };
 }

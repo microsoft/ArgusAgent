@@ -6,23 +6,20 @@ import {
   ChevronRight,
   FileText,
   GitBranch,
-  HelpCircle,
   Pause,
   Play,
-  RotateCcw,
   ShieldCheck,
   TriangleAlert,
   X,
 } from "lucide-react";
+import { isPauseStatus } from "../../../core/src/missionOutcome";
 import { MarkdownExcerpt } from "../components/MarkdownExcerpt";
 import { Button } from "../components/primitives";
-import { MapReaderContent, type MapReaderSelection } from "./MapReaderContent";
-import type { ArtifactInfo } from "../api";
-import type { MapCopy, CardReference } from "./presentation";
-import { ACTIVE, statusKey } from "./model";
+import { MapReaderContent } from "./MapReaderContent";
+import type { ArtifactInfo, Snapshot } from "../api";
+import { ACTIVE, plainTitle, statusKey } from "./model";
 import {
   STEP_KINDS,
-  humanizeHarnessNote,
   noDetails,
   type StepKind,
   type SubmapLayout,
@@ -30,7 +27,9 @@ import {
   type MapCard,
 } from "./submap";
 import { SubmapEdges } from "./SubmapEdges";
-import { LiveLine } from "./LiveLine";
+import { CardNow, LiveLine } from "./LiveLine";
+import { MapCardFigureContext } from "./cardContext";
+import { WorkspaceImage } from "../components/MarkdownContent";
 import { arrivalDelay } from "./alive";
 
 export type MacroData = MapCard & {
@@ -38,24 +37,15 @@ export type MacroData = MapCard & {
   layout: SubmapLayout;
   frame: { width: number; height: number; scale: number };
   canvasSize?: { width: number; height: number };
-  open: (id: string, history?: boolean) => void;
-  toggleHistory?: (taskId: string) => void;
+  open: (id: string, keyboard?: boolean) => void;
   focused: boolean;
   detailed: boolean;
-  copy?: Pick<MapCopy, "cards" | "version">;
-  /** A short title and a sentence for this task's card, written for the whole
-   * map at once. They stand in until the task's own explanation exists. */
-  words?: { title: string; summary: string };
   readCopy?: (nodeId: string, key: string | null) => void;
-  readerCopy?: MapReaderSelection;
-  live: boolean;
-  paused?: boolean;
+  liveCall?: NonNullable<Snapshot['daemon']['calls']>[number];
+  workStatus?: Pick<NonNullable<Snapshot['work_status']>, 'state' | 'reason' | 'label'>;
   growthDelay?: number;
-  dispatchState?: 'receiving' | 'landed';
   growingSteps?: Record<string, number>;
   growingLinks?: Record<string, number>;
-  /** Fan width the planner declared for this task's formation, if any. */
-  plannedWidth?: number;
   seenCards?: Set<string>;
   restoring?: boolean;
   /** The pointer is on this card, or on one it is related to. */
@@ -65,12 +55,6 @@ export type MacroData = MapCard & {
   arriving?: boolean;
   /** A replay is revealing cards in order. */
   revealing?: boolean;
-  /** The role at work on this card right now, when the session is live. */
-  phase?: string;
-  readOnly: boolean;
-  source: string;
-  quote: (ref: CardReference) => void;
-  menu: (ref: CardReference, point: { x: number; y: number }) => void;
   readStep: (
     id: string,
     rect: {
@@ -85,59 +69,53 @@ export type MacroData = MapCard & {
 export type MacroNode = Node<MacroData, "task">;
 /** Artifact previews change often and are only read inside the open reader;
  * context keeps them out of every node's data so updates skip idle nodes. */
-/** Operator margin notes per node id; provided once by MapPanel so note
- * updates never churn every node's data object. */
-export const MapNotesContext = createContext<{
-  notes: Record<string, import("./notes").MapNote[]>;
-}>({ notes: {} });
 export const MapArtifactContext = createContext<{
+  sessionId?: string;
   artifacts?: ArtifactInfo[];
   onOpenArtifact?: (path: string) => void;
+  workspace?: string;
 }>({});
 const KINDS: Record<StepKind, [string, string]> = {
-  plan: ["Planner", "Planner"],
-  execution: ["Engineer", "Engineer"],
-  review: ["Reviewer", "Reviewer"],
-  revision: ["修订", "Revise"],
+  plan: ["计划", "Plan"],
+  execution: ["动手处理", "Work"],
+  review: ["检查结果", "Check"],
   result: ["结果", "Result"],
 };
 const ICONS = {
   plan: GitBranch,
   execution: Play,
   review: ShieldCheck,
-  revision: RotateCcw,
   result: FileText,
 };
 /* Status words a reader outside the team understands at a glance. */
 const STATES: Record<string, [string, string]> = {
-  done: ["已完成", "Completed"],
+  done: ["已结束", "Ended"],
   running: ["进行中", "In progress"],
   pending: ["待开始", "Planned"],
   failed: ["执行失败", "Execution failed"],
-  review_unavailable: ["当次审查异常", "Review error on this attempt"],
-  aborted: ["已取消", "Cancelled"],
-  cancelled: ["已取消", "Cancelled"],
+  review_unavailable: ["这次结果检查没有完成", "Result check did not finish"],
+  held: ["工作暂停，后续尚未安排", "Work paused; no next step scheduled"],
+  aborted: ["已结束", "Ended"],
+  cancelled: ["已结束", "Ended"],
   skipped: ["已跳过", "Skipped"],
-  superseded: ["已被新计划替代", "Replaced by a new plan"],
-  question: ["等待答复", "Waiting for an answer"],
-  paused: ["已暂停", "Paused"],
-  paused_external_work: ["等待后台任务", "Waiting on background work"],
+  question: ["等你回答", "Waiting for your answer"],
+  paused: ["已停止", "Stopped"],
   missing: ["记录中缺失", "Not in this record"],
   unknown: ["状态未知", "Unknown"],
-  continue: ["需再改一轮", "Another pass needed"],
+  engineer: ["需再改一轮", "Another pass needed"],
+  operator: ["等你回答", "Waiting for your answer"],
+  manager: ["等经理定夺", "With the Manager to decide"],
   blocked: ["受阻", "Held up"],
   started: ["进行中", "Under way"],
   recorded: ["已记录", "On record"],
   requested: ["修改建议", "Requested"],
-  replan: ["需要调整计划", "Plan needs adjusting"],
-  replan_requested: ["需要调整计划", "Plan needs adjusting"],
+  planner: ["需要调整计划", "Plan needs adjusting"],
 };
 /* One sentence per stage, so a newcomer learns who does what while reading. */
 const KIND_NOTES: Record<StepKind, [string, string]> = {
-  plan: ["规划者决定要做什么、为什么做", "The Planner decides what to do and why"],
-  execution: ["工程师动手把事情做出来", "The Engineer does the work"],
-  review: ["审阅者独立核查结果", "The Reviewer checks the result independently"],
-  revision: ["审阅者要求修改的地方", "What the Reviewer asked to change"],
+  plan: ["接下来要做什么，为什么这样做", "What to do next and why"],
+  execution: ["实际做了什么，遇到了什么问题", "What was done and what happened"],
+  review: ["结果是否正确，有什么依据", "Whether the result is correct and what supports it"],
   result: ["这项任务最后得到了什么", "What the task produced in the end"],
 };
 /* A single-agent turn has a different cast: you asked, Argus worked, Argus answered. */
@@ -145,30 +123,36 @@ const TURN_KINDS: Record<StepKind, [string, string]> = {
   plan: ["提问", "Asked"],
   execution: ["Argus 查证", "Argus"],
   review: ["核对", "Check"],
-  revision: ["修订", "Revise"],
   result: ["回答", "Answer"],
 };
 const TURN_KIND_NOTES: Record<StepKind, [string, string]> = {
   plan: ["你提出的要求", "What you asked for"],
   execution: ["Argus 自己动手查证、运行命令", "Argus did the work itself: read, searched, ran commands"],
   review: ["对结果的核对", "A check of the result"],
-  revision: ["需要修改的地方", "What had to change"],
   result: ["Argus 给出的回答", "What Argus answered"],
 };
 const sourceLabel = (step: SubmapStep, zh: boolean) =>
-  step.source === "team"
-    ? zh ? "子任务工作记录" : "Subtask work record"
-    : step.source === "task"
+  step.source === "task"
     ? zh
       ? "任务记录"
       : "Task record"
-    : step.source === "interval"
-      ? zh
-        ? "根据同期记录关联"
-        : "By execution window"
-      : zh
+    : zh
         ? "来自任务记录"
         : "Linked event";
+
+/** The task's figure on its card, when it has one: the result shows itself.
+ * A component of its own, so a poll that moves nothing else leaves the image
+ * (and its loaded preview) where it is. */
+export function CardFigure({ taskId, title }: { taskId: string; title: string }) {
+  const { sid, figures } = useContext(MapCardFigureContext);
+  const path = figures.get(taskId);
+  if (!sid || !path) return null;
+  return (
+    <div className="map-card-figure" data-testid="map-card-figure" data-path={path}>
+      <WorkspaceImage sid={sid} path={path} src={path} alt={`${title} · ${path.split("/").pop()}`} className="map-card-figure-image" />
+    </div>
+  );
+}
 
 /** Both levels occupy the same fixed node; only the camera changes their apparent size. */
 export const MacroTaskNode = memo(function MacroTaskNode({
@@ -176,138 +160,60 @@ export const MacroTaskNode = memo(function MacroTaskNode({
   data,
 }: NodeProps<MacroNode>) {
   const { task, ordinal, zh, layout: currentLayout, focused, detailed } = data;
-  const { artifacts, onOpenArtifact } = useContext(MapArtifactContext);
-  const cardNotes = useContext(MapNotesContext).notes[task.id] ?? [];
+  const paused = data.workStatus?.state === 'paused';
+  const { artifacts, onOpenArtifact, workspace, sessionId } = useContext(MapArtifactContext);
   const [arrive] = useState(() => !!data.revealing || (!data.restoring && !data.seenCards?.has(id)));
   useEffect(() => { data.seenCards?.add(id); }, [data.seenCards, id]);
   const [readingLayout, setReadingLayout] = useState<SubmapLayout | null>(null);
   const layout = readingLayout || currentLayout;
-  const currentStep = (step: SubmapStep) => step.source === 'team'
-    ? currentLayout.steps.find((current) => current.id === step.id) || step : step;
   const screenWidth = data.canvasSize?.width || window.innerWidth;
   const screenHeight = data.canvasSize?.height || window.innerHeight;
   useEffect(() => {
-    if (!detailed) {
-      setDetailId(null);
-      setReadingLayout(null);
-      data.readCopy?.(id, null);
-    }
-  }, [detailed]);
+    setDetailId(null);
+    setReadingLayout(null);
+    data.readCopy?.(id, null);
+  }, [detailed, data.part]);
   const [detailId, setDetailId] = useState<string | null>(null);
   const previousStatus = useRef(task.status);
   const [completedNow, setCompletedNow] = useState(false);
   useEffect(() => {
     const changed = previousStatus.current !== task.status;
     previousStatus.current = task.status;
-    if (!changed || task.status !== 'done' || data.completionScope) return;
+    if (!changed || task.status !== 'done') return;
     setCompletedNow(true);
     const timer = setTimeout(() => setCompletedNow(false), 1500);
     return () => clearTimeout(timer);
-  }, [task.status, data.completionScope]);
-  const selectedDetail = layout.steps.find((s) => s.id === detailId);
-  const detail = selectedDetail ? currentStep(selectedDetail) : undefined;
-  const detailTs = detail?.updatedAt ?? detail?.ts;
+  }, [task.status]);
+  const detail = layout.steps.find((s) => s.id === detailId);
+  const detailTs = detail?.ts;
   const isLastPart = data.part === data.partCount;
-  const state = !isLastPart || data.completionScope
+  const state = (detailed && !isLastPart)
     ? "recorded"
     : task.status === "missing"
       ? "missing"
-      : data.paused && ACTIVE.has(task.status) ? "paused" : statusKey(task);
-  const displayedState = state === 'paused' && task.status === 'paused_external_work'
-    ? task.status : state;
+      : (task.status === 'blocked') ? 'question'
+      : paused && ACTIVE.has(task.status) ? data.workStatus?.reason === 'operator_input' ? 'question' : 'paused' : statusKey(task);
   const summaryScale = Math.min(
     data.frame.width / 288,
     data.frame.height / 280,
   );
-  const copy = data.copy?.cards || {};
-  // Drifted status makes the generated summary dated, not wrong: keep showing
-  // yesterday's prose and only hint that a refresh is on its way.
-  // Only promise a refresh while the task is still moving: a terminal task
-  // whose copy never regenerates would wear the hint forever.
-  const staleSummary =
-    Boolean(copy[task.id]?.summary) &&
-    copy[task.id]?.task_status !== task.status &&
-    (ACTIVE.has(task.status) || task.status === "pending");
-  const stepCopy = (step: SubmapStep) => {
-    if (step.completionScope || step.status === "review_unavailable") return undefined;
-    const saved = copy[step.id];
-    if (step.source !== 'team') return saved;
-    const index = saved?.event_ids?.indexOf(step.id) ?? -1;
-    return currentStep(step).revision && index >= 0 && saved?.event_revisions?.[index] === currentStep(step).revision ? saved : undefined;
-  };
-  // A reader's own turn keeps the words the reader used.
-  const words = task.kind === "turn" ? undefined : data.words;
-  // The words written for the map say what a task is about and never claim an
-  // outcome, so they may head a card whose execution ended short of its goal;
-  // an explanation's own title may not.
-  const title = (data.completionScope ? "" : copy[task.id]?.title) || words?.title || task.title;
+  const title = plainTitle(task.title);
   const range = zh
     ? `环节 ${data.start}–${data.end} / ${data.totalSteps}`
     : `Steps ${data.start}–${data.end} / ${data.totalSteps}`;
-  const partSummary =
-    data.partCount > 1 && !isLastPart
-      ? layout.steps
-          .map((step) => stepCopy(step)?.summary || currentStep(step).summary || currentStep(step).detail)
-          .filter(
-            (value) => value && ![noDetails(true), noDetails(false)].includes(value),
-          )
-          .at(-1)
-      : undefined;
-  const objectiveVisible = isLastPart && task.objective && task.objective.trim() !== task.title.trim();
-  // What has been written about this task. An explanation written before the
-  // execution ended short of its goal may claim more than happened, so only
-  // the map's own words (written knowing how the execution ended) stand then.
-  const reviewUnavailable = state === "review_unavailable";
-  const reviewSummary = zh ? "当次审查器未能给出判断，未形成审阅结论。" : "The Reviewer could not return a judgment on this attempt.";
-  const written = reviewUnavailable ? reviewSummary
-    : (data.completionScope ? "" : copy[task.id]?.summary) || words?.summary || "";
-  // A card says one thing under its title: what the task found. That its
-  // execution ended short of the goal is on the state chip; the sentence for
-  // it fills the card only while nothing has been written.
-  const cardSummary = (isLastPart ? task.pending_question : "") || partSummary ||
-    written || data.completionScope || task.pending_question ||
-    humanizeHarnessNote(task.summary || "", zh).summary || task.summary ||
-    (!objectiveVisible ? task.objective : "");
   const scale = Math.min(
     data.frame.width / layout.width,
     data.frame.height / layout.height,
   );
   const activityStep =
-    isLastPart && data.live && ACTIVE.has(task.status)
+    isLastPart && ACTIVE.has(task.status)
       ? [...layout.steps]
           .reverse()
-          .find((s) => s.source !== 'team' && !["plan", "result"].includes(s.kind))?.id
+          .find((s) => !["plan", "result"].includes(s.kind))?.id
       : null;
-  const activeStep = data.paused ? null : activityStep;
-  const teamSteps = currentLayout.steps.filter((step) => step.source === 'team');
-  const activeTeamSteps = data.live ? teamSteps.filter((step) => ACTIVE.has(step.status)).map((step) => step.id) : [];
-  const teamComplete = teamSteps.filter((step) => step.status === 'done').length;
-  const teamRunning = teamSteps.filter((step) => ACTIVE.has(step.status)).length;
-  const teamSummary = (zh ? `子任务 ${teamComplete}/${teamSteps.length} 完成 · ${teamRunning} 进行中` : `Subtasks ${teamComplete}/${teamSteps.length} done · ${teamRunning} running`)
-    + ((data.plannedWidth ?? 0) > teamSteps.length
-      ? zh ? ` · 计划并行 ×${data.plannedWidth}` : ` · planned ×${data.plannedWidth}`
-      : "");
-  const isStepActive = (step: SubmapStep) => step.source === 'team'
-    ? activeTeamSteps.includes(step.id) : activeStep === step.id;
-  const stepStatus = (step: SubmapStep) => step.source === 'team'
-    ? currentStep(step).status
-    : activityStep === step.id ? data.paused ? 'paused' : 'running' : step.status;
-  const reference = (step?: SubmapStep): CardReference => ({
-    source: data.source,
-    task_id: task.id,
-    task_title: title,
-    lang: zh ? "zh" : "en",
-    part: data.partCount > 1 ? data.part : undefined,
-    step_id: step?.id,
-    step_title: step?.title,
-    team_id: step?.teamId,
-    team_task_id: step?.teamTaskId,
-    event_ids: step
-      ? step.eventIds
-      : data.partCount > 1
-        ? [...new Set(layout.steps.flatMap((s) => s.eventIds))]
-        : copy[task.id]?.event_ids || [],
-  });
+  const activeStep = paused || (task.status === 'blocked') ? null : activityStep;
+  const stepStatus = (step: SubmapStep) =>
+    activityStep === step.id ? paused || (task.status === 'blocked') ? state : 'running' : step.status;
   const readerWidth = Math.min(
     640,
     layout.width - 48,
@@ -339,6 +245,10 @@ export const MacroTaskNode = memo(function MacroTaskNode({
   });
   const reader = detail ? rectFor(detail) : null;
   const read = (step: SubmapStep) => {
+    if (step.source === 'task' && data.readCopy) {
+      data.readCopy(id, task.id);
+      return;
+    }
     setReadingLayout(layout);
     setDetailId(step.id);
     data.readCopy?.(id, step.id);
@@ -351,13 +261,15 @@ export const MacroTaskNode = memo(function MacroTaskNode({
   }, [screenWidth, screenHeight]);
   const stateLabel = (s: string) =>
     (STATES[
-      s === 'paused_external_work' ? s : s.startsWith("paused_") ? "paused" : ACTIVE.has(s) ? "running" : s
+      isPauseStatus(s) ? "paused" : ACTIVE.has(s) ? "running" : s
     ] ?? STATES.unknown)[zh ? 0 : 1];
-  const taskStateLabel = data.completionScope
-    ? zh ? "当次结束 · 当时目标未完成" : "Execution ended · goal incomplete then"
-    : task.turn_kind === 'qa' && ['done', 'running', 'cancelled', 'failed'].includes(state)
+  const answered = task.turn_kind === 'qa' && layout.steps.some(step => step.kind === 'result' && step.source === 'event');
+  const requestAction = answered ? (zh ? '查看回答' : 'Read answer') : (zh ? '阅读请求' : 'Read request');
+  const taskStateLabel = task.turn_kind === 'qa' && state === 'paused' && data.workStatus ? data.workStatus.label[zh ? 'zh-CN' : 'en']
+    : task.turn_kind === 'qa' && state === 'running' && !data.liveCall ? stateLabel(state)
+    : task.turn_kind === 'qa' && (state !== 'done' || answered) && ['done', 'running', 'cancelled', 'failed'].includes(state)
     ? ({ done: ['已回答', 'Answered'], running: ['正在回答', 'Answering'], cancelled: ['已中断', 'Interrupted'], failed: ['回答失败', 'Answer failed'] } as Record<string, string[]>)[state][zh ? 0 : 1]
-    : stateLabel(displayedState);
+    : stateLabel(state);
   return (
     <article
       className={`map-macro map-state-${state}`}
@@ -365,8 +277,6 @@ export const MacroTaskNode = memo(function MacroTaskNode({
       data-task-id={task.id}
       data-card-id={id}
       data-part={data.part}
-      data-history={!isLastPart}
-      data-has-history={!!data.historyCount}
       // A first opening lets every card take the stage, whether or not the
       // viewport had already rendered it once; a replay only animates cards
       // that are being revealed.
@@ -374,7 +284,6 @@ export const MacroTaskNode = memo(function MacroTaskNode({
       data-lit={!!data.lit}
       data-hovered={!!data.hovered}
       data-growing={data.growthDelay != null}
-      data-dispatch={data.dispatchState}
       style={{
         animationDelay: `${data.growthDelay ?? (data.arriving ? arrivalDelay(ordinal) : 0)}ms`,
       } as CSSProperties}
@@ -382,12 +291,7 @@ export const MacroTaskNode = memo(function MacroTaskNode({
       data-detailed={detailed}
       aria-label={title}
       data-completed-now={completedNow}
-      data-active={activeTeamSteps.length > 0 || isLastPart && data.live && !data.paused && ACTIVE.has(task.status)}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        data.menu(reference(), { x: e.clientX, y: e.clientY });
-      }}
+      data-active={!paused && task.status !== 'blocked' && ACTIVE.has(task.status)}
     >
       {(["source", "target"] as const).flatMap((type) =>
         [Position.Left, Position.Right, Position.Top, Position.Bottom].map(
@@ -404,13 +308,16 @@ export const MacroTaskNode = memo(function MacroTaskNode({
       )}
       <div
         className="macro-summary"
-        aria-hidden={detailed}
+        {...{ inert: detailed ? '' : undefined }}
         style={{
           "--summary-height": `${data.frame.height / summaryScale - 20}px`,
+          // design.css sizes the far-view title from this and the zoom step.
+          "--summary-scale": summaryScale,
           width: data.frame.width / summaryScale - 20,
           transform: `translate(-50%, -50%) scale(${summaryScale})`,
         } as import("react").CSSProperties}
       >
+
         <button
           className={`map-card map-state-${state} nodrag nopan`}
           data-testid="map-card"
@@ -418,20 +325,13 @@ export const MacroTaskNode = memo(function MacroTaskNode({
           data-card-id={id}
           data-part={data.part}
           tabIndex={detailed ? -1 : 0}
-          onClick={() => task.turn_kind === 'qa' && data.readCopy ? data.readCopy(id, task.id) : data.open(id)}
-          aria-label={`${title} · ${task.turn_kind === 'qa' ? (zh ? '查看回答' : 'Read answer') : zh ? "放大任务" : "Explore task"}`}
+          onClick={(event) => task.turn_kind === 'qa' && data.readCopy ? data.readCopy(id, task.id) : data.open(id, event.detail === 0)}
         >
           <div className="map-card-top">
-            <span className="map-card-number">
-              {task.turn_kind === 'qa' ? (zh ? "问答" : "Q&A") : isLastPart ? (zh ? "任务" : "MISSION") : (zh ? "历史" : "HISTORY")}
-              {" "}{String(ordinal).padStart(2, "0")}
-              {!isLastPart && ` · ${data.part}/${data.partCount}`}
+            <span className="map-card-kind">
+              {task.turn_kind === 'qa' ? (zh ? "请求" : "Request") : (zh ? "任务" : "MISSION")}
             </span>
-            {/* An earlier part of a long task has no state of its own; the
-                task's state is read on its last part, so no chip here. An
-                execution that ended before the goal was complete keeps its
-                label even on a recorded part. */}
-            {(state !== "recorded" || data.completionScope) && (
+            {state !== "recorded" && (
               <span className="map-status">
                 {state === "done" ? (
                   <Check size={11} />
@@ -439,9 +339,7 @@ export const MacroTaskNode = memo(function MacroTaskNode({
                   <X size={11} />
                 ) : state === "review_unavailable" ? (
                   <TriangleAlert size={11} />
-                ) : state === "question" ? (
-                  <HelpCircle size={11} />
-                ) : state === "paused" ? (
+                ) : state === "question" || state === "paused" || state === "held" ? (
                   <Pause size={11} />
                 ) : (
                   <span className="map-state-dot" />
@@ -450,35 +348,25 @@ export const MacroTaskNode = memo(function MacroTaskNode({
               </span>
             )}
           </div>
-          <h3>
+          <h2 title={title}>
             <MarkdownExcerpt>{title}</MarkdownExcerpt>
-            {cardNotes.length > 0 && (
-              <span
-                className="macro-note-badge"
-                title={zh ? "操作员批注" : "Operator notes"}
-              >
-                {cardNotes.length}
-              </span>
-            )}
-          </h3>
-          {/* The planner's own specification stands in only while nothing has
-              been written about the task: beside a written sentence it is a
-              second, longer way of saying the title. */}
-          {objectiveVisible && !written && (
-            <p className="map-card-objective" title={task.objective}>{task.objective}</p>
-          )}
-          {cardSummary && cardSummary.trim() !== (objectiveVisible ? task.objective.trim() : "") &&
-            <div className="map-card-copy"><MarkdownExcerpt>{cardSummary}</MarkdownExcerpt></div>}
+          </h2>
+          {/* The overview shows the current holder and latest word; past steps
+              stay in the detail pages. */}
+          <div className="map-card-state" data-question={task.status === 'blocked'}>
+            <CardNow task={task} zh={zh} />
+            <CardFigure taskId={task.id} title={title} />
+          </div>
           {/* The course a task ran: planned, carried out, reviewed, delivered.
               Four marks, inked where the record holds a step of that kind, so a
               whole map shows at a glance which tasks were reviewed and which
               stopped short. A chat turn has no such course. */}
-          {task.kind !== 'turn' && (
+          {task.turn_kind !== 'qa' && (
             <div className="map-card-course" aria-label={zh ? '任务经过' : 'Course of the task'}>
               {(['plan', 'execution', 'review', 'result'] as const).map((kind) => {
                 const StageIcon = ICONS[kind];
                 const present = layout.steps.some((step) => step.kind === kind);
-                const active = layout.steps.some((step) => step.kind === kind && isStepActive(step));
+                const active = layout.steps.some((step) => step.kind === kind && activeStep === step.id);
                 const label = zh ? { plan: '规划', execution: '执行', review: '审查', result: '交付' }[kind] : KINDS[kind][1];
                 return (
                   <span key={kind} className={`submap-kind-${kind}`} data-present={present} data-active={active} title={label}>
@@ -490,62 +378,43 @@ export const MacroTaskNode = memo(function MacroTaskNode({
             </div>
           )}
           {(() => {
-            const live = isLastPart && data.live && !data.paused && ACTIVE.has(task.status);
+            const live = !paused && task.status !== 'blocked' && ACTIVE.has(task.status) && !!data.liveCall;
             // The state is on the chip at the top of the card; it is not said
             // again down here unless the card has no chip.
-            const chip = state !== "recorded" || !!data.completionScope;
-            const team = !!data.historyCount && teamSteps.length > 0;
-            if (!live && isLastPart && chip && !team) return null;
+            const chip = state !== "recorded";
+            if (!live && chip) return null;
             return (
               <div className="map-card-stages">
                 {live
-                  ? <LiveLine role={data.phase ?? task.role} since={task.started_ts} zh={zh} />
-                  : isLastPart && chip ? null
-                  : <span className="map-card-recorded">{isLastPart ? taskStateLabel : (zh ? "历史记录 · 非当前执行" : "History · not current execution")}</span>}
-                {team && <span className="map-card-team-summary">{teamSummary}</span>}
+                  ? <LiveLine role={data.liveCall!.role} since={data.liveCall!.started_ts} zh={zh} />
+                  : chip ? null
+                  : <span className="map-card-recorded">{taskStateLabel}</span>}
               </div>
             );
           })()}
-          {isLastPart && teamSteps.length > 0 && (
-            <span className="map-card-teambar" aria-hidden>
-              <i
-                style={{
-                  width: `${Math.round((teamComplete / teamSteps.length) * 100)}%`,
-                }}
-              />
-            </span>
-          )}
           <div className="map-card-bottom">
-            <span className={teamSteps.length ? 'map-card-team-summary' : undefined} title={range}>
-              {task.turn_kind === 'qa' ? (zh ? '问题与回答' : 'Question and answer') : data.historyCount ? "" : teamSteps.length
-                ? teamSummary
-                : data.plannedWidth && ACTIVE.has(task.status)
-                ? zh ? `并行编队 ×${data.plannedWidth} 展开中` : `Fanning out ×${data.plannedWidth}`
-                : data.partCount > 1
-                ? range
-                : `${layout.steps.length} ${zh ? "个环节" : "steps"}`}
+            <span title={range}>
+              {task.turn_kind === 'qa' ? (zh ? '请求记录' : 'Request record') : `${data.totalSteps} ${zh ? "个环节" : "steps"}`}
             </span>
             <span className="map-card-submap-hint">
-              {staleSummary
-                ? zh ? "描述更新中" : "Summary updating"
-                : task.turn_kind === 'qa' ? (zh ? "查看回答" : "Read answer") : zh ? "查看进展" : "View progress"}
+              {task.turn_kind === 'qa' ? requestAction : zh ? "查看进展" : "View progress"}
               <ChevronRight size={12} />
             </span>
           </div>
         </button>
-        {!!data.historyCount && data.toggleHistory && (
-          <button type="button" className="map-history-toggle nodrag nopan"
-            aria-expanded={data.historyExpanded}
-            aria-label={`${zh ? "任务历史" : "Mission history"}: ${title}`}
-            title={zh ? `保留全部 ${data.totalSteps} 个环节` : `All ${data.totalSteps} steps retained`}
-            onClick={() => data.toggleHistory?.(task.id)}>
-            {data.historyExpanded ? (zh ? "收起历史" : "Hide history") : `${zh ? "历史" : "History"} ${data.historyCount}`}
-            <ChevronRight size={12} />
-          </button>
+        {task.status === 'done' && !!task.result_paths?.length && onOpenArtifact && (
+          <div className="map-card-results nodrag nopan">
+            {task.result_paths.slice(0, 1).map((path) => (
+              <button key={path} type="button" title={path} onClick={() => onOpenArtifact(path)}>
+                {path.split('/').pop()}
+              </button>
+            ))}
+          </div>
         )}
       </div>
       {focused && <div
         className={`macro-detail ${detail ? "is-reading" : ""}`}
+        data-stacked={layout.stacked || undefined}
         aria-hidden={!detailed}
         style={{
           width: layout.width,
@@ -555,23 +424,21 @@ export const MacroTaskNode = memo(function MacroTaskNode({
         }}
       >
         <header className="macro-heading">
-          <span className="macro-index">
-            {String(ordinal).padStart(2, "0")}
-          </span>
           <div>
             <small>
               {data.partCount > 1
                 ? zh
                   ? `第 ${data.part} / ${data.partCount} 部分`
                   : `Part ${data.part} / ${data.partCount}`
-                : task.turn_kind === 'qa' ? (zh ? '问答内容' : 'Q&A') : zh
+                : task.turn_kind === 'qa' ? (zh ? '请求内容' : 'Request') : zh
                   ? "任务内部"
                   : "INSIDE THIS TASK"}
             </small>
             <h2><MarkdownExcerpt>{title}</MarkdownExcerpt></h2>
+
           </div>
-          {(state !== "recorded" || data.completionScope) && (
-            <span className="macro-state" title={data.completionScope}>{taskStateLabel}</span>
+          {state !== "recorded" && (
+            <span className="macro-state">{taskStateLabel}</span>
           )}
           {detailed && isLastPart ? <Button data-testid="map-task-read" className="nodrag nopan text-xs"
             onClick={() => {
@@ -582,30 +449,22 @@ export const MacroTaskNode = memo(function MacroTaskNode({
               setDetailId(null);
               setReadingLayout(null);
               data.readCopy?.(id, task.id);
-            }}>{task.turn_kind === 'qa' ? (zh ? "查看回答" : "Read answer") : zh ? "阅读任务说明" : "Read task explanation"}</Button> : null}
+            }}>{task.turn_kind === 'qa' ? requestAction : zh ? "阅读任务说明" : "Read task explanation"}</Button> : null}
         </header>
         <div className="macro-stage-key">
           {STEP_KINDS
-            .filter((kind) => task.kind !== 'turn' || layout.steps.some((s) => s.kind === kind))
+            .filter((kind) => task.turn_kind !== 'qa' || layout.steps.some((s) => s.kind === kind))
             .map((kind) => (
             <span
               key={kind}
               className={`submap-kind-${kind} ${layout.steps.some((s) => s.kind === kind) ? "" : "is-unrecorded"}`}
-              title={task.kind === 'turn' ? TURN_KIND_NOTES[kind][zh ? 0 : 1] : KIND_NOTES[kind][zh ? 0 : 1]}
+              title={task.turn_kind === 'qa' ? TURN_KIND_NOTES[kind][zh ? 0 : 1] : KIND_NOTES[kind][zh ? 0 : 1]}
             >
-              {task.kind === 'turn' ? TURN_KINDS[kind][zh ? 0 : 1] : KINDS[kind][zh ? 0 : 1]}
+              {task.turn_kind === 'qa' ? TURN_KINDS[kind][zh ? 0 : 1] : KINDS[kind][zh ? 0 : 1]}
             </span>
           ))}
         </div>
-        {cardNotes.length > 0 && (
-          <aside className="macro-notes" aria-label={zh ? "操作员批注" : "Operator notes"}>
-            <small>{zh ? "批注" : "Notes"}</small>
-            {cardNotes.map((note) => (
-              <p key={note.id}>{note.text}</p>
-            ))}
-          </aside>
-        )}
-        <SubmapEdges layout={layout} growing={data.growingLinks} activeStep={activeStep} activeTeamSteps={activeTeamSteps} />
+        <SubmapEdges layout={layout} growing={data.growingLinks} activeStep={activeStep} />
         {layout.columns.map((col) => (
           <div
             className="macro-column-label"
@@ -615,8 +474,7 @@ export const MacroTaskNode = memo(function MacroTaskNode({
             {col.title}
           </div>
         ))}
-        {layout.steps.map((recorded, stepIndex) => {
-          const step = currentStep(recorded);
+        {layout.steps.map((step, stepIndex) => {
           const Icon = ICONS[step.kind];
           return (
             <button
@@ -625,16 +483,9 @@ export const MacroTaskNode = memo(function MacroTaskNode({
               data-testid="submap-step"
               data-step-id={step.id}
               data-source={step.source}
-              data-team-id={step.teamId}
-              data-team-task-id={step.teamTaskId}
               data-status={stepStatus(step)}
-              data-active={isStepActive(step)}
+              data-active={activeStep === step.id}
               data-growing={data.growingSteps?.[step.id] != null}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                data.menu(reference(step), { x: e.clientX, y: e.clientY });
-              }}
               style={{
                 animationDelay: `${data.growingSteps?.[step.id] ?? 0}ms`,
                 "--step-index": stepIndex,
@@ -648,30 +499,22 @@ export const MacroTaskNode = memo(function MacroTaskNode({
               <div className="submap-step-meta">
                 <span>
                   <Icon size={16} />
-                  {step.source === 'team' ? (zh ? '子任务 · ' : 'Subtask · ') : ''}{(task.kind === 'turn' ? TURN_KINDS : KINDS)[step.kind][zh ? 0 : 1]}
-                  {step.round != null && (
-                    <em className="submap-round">
-                      {zh ? `第 ${step.round} 轮` : `Round ${step.round}`}
-                    </em>
-                  )}
+                  {(task.turn_kind === 'qa' ? TURN_KINDS : KINDS)[step.kind][zh ? 0 : 1]}
+
                 </span>
                 <small>
-                  {step.completionScope && step.status === 'recorded'
-                    ? zh ? '执行结束' : 'Execution ended'
-                    : step.source === 'team' && stepStatus(step) === 'failed' ? (zh ? '失败' : 'Failed') : stateLabel(stepStatus(step))}
+                  {stateLabel(stepStatus(step))}
                 </small>
               </div>
-              <h4><MarkdownExcerpt>{step.title}</MarkdownExcerpt></h4>
+              <h3><MarkdownExcerpt>{step.title}</MarkdownExcerpt></h3>
               <div className="submap-step-copy"><MarkdownExcerpt>
-                {stepCopy(step)?.summary ||
-                  currentStep(step).summary ||
+                {step.summary ||
                   step.detail ||
                   noDetails(zh)}
               </MarkdownExcerpt></div>
               <div className="submap-step-foot">
                 <span title={sourceLabel(step, zh)}>
                   {zh ? "查看详情" : "Read more"}
-                  {step.workCount ? <em className="submap-step-work">{zh ? ` · ${step.workCount} 步操作` : ` · ${step.workCount} actions`}</em> : null}
                 </span>
                 <ChevronRight size={14} />
               </div>
@@ -687,14 +530,14 @@ export const MacroTaskNode = memo(function MacroTaskNode({
             <div>
               <button
                 disabled={!data.previousId}
-                onClick={() => data.previousId && data.open(data.previousId, true)}
+                onClick={() => data.previousId && data.open(data.previousId)}
               >
                 <ChevronLeft size={14} />
                 {zh ? "上一部分" : "Previous part"}
               </button>
               <button
                 disabled={!data.nextId}
-                onClick={() => data.nextId && data.open(data.nextId, true)}
+                onClick={() => data.nextId && data.open(data.nextId)}
               >
                 {zh ? "下一部分" : "Next part"}
                 <ChevronRight size={14} />
@@ -715,15 +558,10 @@ export const MacroTaskNode = memo(function MacroTaskNode({
               width: reader.width,
               height: reader.height,
             }}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              data.menu(reference(detail), { x: e.clientX, y: e.clientY });
-            }}
           >
             <header>
               <span>
-                {(task.kind === 'turn' ? TURN_KINDS : KINDS)[detail.kind][zh ? 0 : 1]}
+                {(task.turn_kind === 'qa' ? TURN_KINDS : KINDS)[detail.kind][zh ? 0 : 1]}
                 {task.turn_kind !== 'qa' && <small className="macro-reader-note">{KIND_NOTES[detail.kind][zh ? 0 : 1]}</small>}
               </span>
               <button
@@ -738,11 +576,11 @@ export const MacroTaskNode = memo(function MacroTaskNode({
                 <X size={20} />
               </button>
             </header>
-            <h3><MarkdownExcerpt>{stepCopy(detail)?.title || detail.title}</MarkdownExcerpt></h3>
+            <h3><MarkdownExcerpt>{detail.title}</MarkdownExcerpt></h3>
             <div className="macro-reader-body">
-              <MapReaderContent cardKey={detail.id} taskId={task.id} card={stepCopy(detail)} task={task}
-                readOnly={data.readOnly}
-                originalDetail={detail.detail || noDetails(zh)} selection={data.readerCopy}
+              <MapReaderContent sessionId={sessionId} eventId={detail.source === 'event' ? detail.id : undefined} cardKey={detail.id} taskId={task.id} task={task}
+                workspace={workspace}
+                originalDetail={detail.detail || noDetails(zh)} zh={zh}
                 artifacts={artifacts} onOpenArtifact={onOpenArtifact} />
             </div>
             <footer>
@@ -753,11 +591,6 @@ export const MacroTaskNode = memo(function MacroTaskNode({
                     )
                   : ""}
               </span>
-              {!data.readOnly && (
-                <button onClick={() => data.quote(reference(detail))}>
-                  {zh ? "引用此项" : "Reference"}
-                </button>
-              )}
             </footer>
           </section>
         )}

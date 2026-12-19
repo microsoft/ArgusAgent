@@ -1,26 +1,29 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { TaskTrace } from '../components/TaskTrace';
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type { Edge } from "@xyflow/react";
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { api } from "../api";
 import { Modal } from "../components/Modal";
 import { MapCanvas } from "../map/MapPanel";
 import { MapReaderContent } from "../map/MapReaderContent";
 import type { MacroNode } from "../map/MacroTaskNode";
 import type { Dataset } from "../map/model";
-import type { MapCopy } from "../map/presentation";
-import * as mapCopyHook from "../map/useMapCopy";
+import type { CameraMemory } from "../map/useSemanticCamera";
 
 const fitCamera = vi.hoisted(() => vi.fn<(ids?: ReadonlySet<string>) => void>());
 const initialization = vi.hoisted(() => ({ ready: false }));
+const memory = vi.hoisted(() => ({ camera: undefined as CameraMemory | undefined }));
+const restoreCamera = vi.hoisted(() => vi.fn());
+const focusSearch = vi.hoisted(() => vi.fn());
 
 vi.mock("@xyflow/react", async (original) => {
   const react = await import("react");
   return {
     ...await original<typeof import("@xyflow/react")>(),
-    ReactFlow: ({ nodes, edges, onlyRenderVisibleElements }: { nodes: MacroNode[]; edges: Edge[]; onlyRenderVisibleElements: boolean }) =>
-      <div data-testid="flow" data-nodes={nodes} data-edges={edges} data-culling={onlyRenderVisibleElements} />,
+    ReactFlow: ({ nodes, edges, onlyRenderVisibleElements, children }: { nodes: MacroNode[]; edges: Edge[]; onlyRenderVisibleElements: boolean; children: React.ReactNode }) =>
+      <div data-testid="flow" data-nodes={nodes} data-edges={edges} data-culling={onlyRenderVisibleElements}>{children}</div>,
+    Background: () => null, Controls: () => null, MiniMap: () => <aside data-testid="minimap" />,
     useNodesState: () => [...react.useState([]), () => {}],
     useNodesInitialized: () => initialization.ready,
   };
@@ -36,7 +39,7 @@ vi.mock("../map/useSemanticCamera", async () => {
       const fit = useCallback((ids?: ReadonlySet<string>) => { fitCamera(ids); setFocusId(null); }, []);
       return {
         focusId, detailed: !!focusId, canvasSize: { width: 1440, height: 960 },
-        enter, fit, back: fit, readStep: noop, restore: noop, capture: noop,
+        enter, fit, back: fit, readStep: noop, restore: restoreCamera, capture: noop,
         fitUpdatedScene: noop, navigate: noop, onMove: noop, reducedMotion: true,
       };
     },
@@ -46,34 +49,29 @@ vi.mock("../components/Modal", () => ({
   Modal: ({ open, children, label }: ComponentProps<typeof Modal>) => open ? <div role="dialog" aria-label={label}>{children}</div> : null,
   ModalHeader: ({ title, sub }: { title: string; sub?: string }) => <header><h2>{title}</h2><p>{sub}</p></header>,
 }));
-vi.mock("../map/MapComposer", () => ({ MapComposer: () => null }));
-vi.mock("../map/viewMemory", () => ({ recalledView: () => ({}), rememberView: () => {} }));
+vi.mock("../map/viewMemory", () => ({ recalledView: () => memory, rememberView: () => {} }));
 
 const data: Dataset = {
-  id: "live:navigation", title: "Navigation", description: "", kind: "live", read_only: false,
+  id: "live:navigation",
   tasks: [
-    { id: "parent", title: "Route data", objective: "", status: "done", deps: [], ts: 1 },
-    { id: "failed", title: "Route algorithm", objective: "", status: "failed", deps: ["parent"], ts: 2 },
-    { id: "question", title: "Route interface", objective: "", status: "blocked", deps: ["failed"], pending_question: "Which bridge?", ts: 3 },
-    { id: "unrelated", title: "Documentation", objective: "", status: "pending", deps: [], ts: 4 },
+    { id: "parent", title: "Route data", status: "done", deps: [], ts: 1 },
+    { id: "failed", title: "Route algorithm", status: "failed", deps: ["parent"], ts: 2 },
+    { id: "question", title: "Route interface", status: "blocked", deps: ["failed"], ts: 3 },
+    { id: "unrelated", title: "Documentation", status: "pending", deps: [], ts: 4 },
   ],
-  events: [{ id: "failure", item_id: "failed", ts: 1, type: "life.mission.failed", text: "The path is disconnected." }],
+  events: [{ id: "failure", item_id: "failed", ts: 1, type: "handoff", role: "engineer", to: "manager", text: "The path is disconnected." }],
 };
 const props: ComponentProps<typeof MapCanvas> = {
-  data, zh: false, sessionId: "navigation", viewKey: "navigation", paused: true, readOnly: true,
-  events: [],
+  data, zh: false, sessionId: "navigation", viewKey: "navigation", readOnly: true,
   snapshot: {
-    session: { id: "navigation", display_name: "Navigation", objective: "", last_active: 0, cwd: "" },
-    daemon: { alive: false, pid: null, uptime_seconds: null, backend: null, global_daily_cap_usd: null },
-    roles: [], backlog: [], recent_events: [],
+    session: { id: "navigation", display_name: "Navigation", objective: "", last_active: 0, workdir: "" },
+    daemon: { alive: false, pid: null, uptime_seconds: null, backend: null},
+    roles: [], backlog: [],
   },
-  composer: {
-    value: "", onChange: () => {}, onSend: async () => false, pending: false, onCancel: () => {},
-    attachments: [], onAttachmentsChange: () => {}, focusSignal: 0, sessionName: "Navigation", historical: false, zh: false,
-  },
+  pending: false,
   actions: {
     conversationEvents: [], connected: true, artifacts: [], deliveryCount: 0,
-    onOpenDelivery: () => {}, onOpenReceipt: () => {}, onOpenArtifact: () => {}, onAnswer: () => {},
+    onOpenDelivery: () => {}, onOpenReceipt: () => {}, onOpenArtifact: () => {},
   },
 };
 let client: QueryClient;
@@ -87,12 +85,14 @@ const searchCount = () => renderer.root.findByProps({ className: "map-search-cou
 
 beforeEach(() => {
   initialization.ready = false;
+  memory.camera = undefined;
+  restoreCamera.mockClear();
+  focusSearch.mockClear();
   vi.stubGlobal("window", { location: { search: '' }, addEventListener: vi.fn(), removeEventListener: vi.fn() });
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
-  client.setQueryData(['map-copy', 'project', 'navigation', 'en-US', 'navigation'], { cards: {}, relations: [], available: false });
   act(() => { renderer = create(<QueryClientProvider client={client}><MapCanvas {...props} /></QueryClientProvider>, {
     createNodeMock: (element) => element.props.className?.split(" ").includes("map-canvas-wrap")
-      ? { clientWidth: 1440 } : null,
+      ? { clientWidth: 1440, querySelector: () => ({ focus: focusSearch }) } : null,
   }); });
 });
 afterEach(() => {
@@ -103,125 +103,101 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("keeps the explicitly opened task reader when new copy changes relations and background focus", async () => {
-  const key = ['map-copy', 'project', 'navigation', 'en-US', 'navigation'];
-  const retained: MapCopy = { version: 22, available: true, relations: [], cards: { failed: {
-    title: 'Retained task explanation', summary: 'A limited finding', detail: 'Retained evidence', generated_at: 1, version: 22,
-    reader_brief: { why: 'Original question', scope: 'Original scope', next: 'Original assignment', concept: null },
-  } } };
-  const generate = vi.spyOn(api, 'generateMapCopy');
-  await act(async () => { client.setQueryData(key, retained); await new Promise(resolve => setTimeout(resolve, 0)); });
+it("omits the empty status row and ambient decoration without hiding active work", () => {
+  const empty = { ...data, tasks: [], events: [] };
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} data={empty} /></QueryClientProvider>));
+  expect(renderer.root.findAllByProps({ className: "map-status-row" })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ className: "map-ambient" })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ className: "map-canvas-wrap" })).toHaveLength(1);
+
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} data={empty}
+    pending={true} snapshot={{ ...props.snapshot, work_status: { state: "running", reason: "", role: "manager", roles: ["manager"], taskId: "", title: "", activityAt: null, foreground: true, label: { "zh-CN": "正在处理你的请求", en: "Working on your request" } } }} /></QueryClientProvider>));
+  expect(renderer.root.findAllByProps({ className: "map-status-text" })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ className: "map-progress" })).toHaveLength(0);
+});
+
+it('associates the live manager call with one request card and keeps each card’s own action', () => {
+  const requests: Dataset = { ...data, tasks: ['q0', 'q4'].map((id, index) => ({
+    id, title: `Request ${index}`,  status: 'in_progress', role: 'manager', turn_kind: 'qa', ts: index,
+    latest_action: { role: 'manager', text: `Only for ${id}`, ts: index },
+  })), events: [] };
+  const call = { role: 'manager', answers: 'raw-request', request_card_id: 'q4', started_ts: 185 };
+  const snapshot: ComponentProps<typeof MapCanvas>['snapshot'] = { ...props.snapshot,
+    daemon: { ...props.snapshot.daemon, alive: true, calls: [call] },
+    work_status: { state: 'running', reason: '', role: 'manager', roles: ['manager'], taskId: '', title: '',
+      activityAt: 185, foreground: true, label: { 'zh-CN': '正在回复你的消息', en: 'Replying to your message' } },
+  };
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} data={requests} snapshot={snapshot} /></QueryClientProvider>));
+  expect(nodes().map(node => [node.id, node.data.task.latest_action?.text, node.data.liveCall])).toEqual([
+    ['q0', 'Only for q0', undefined], ['q4', 'Only for q4', call],
+  ]);
+  const next = { ...snapshot, daemon: { ...snapshot.daemon, calls: [{ ...call, request_card_id: 'q0', started_ts: 195 }] } };
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} data={requests} snapshot={next} /></QueryClientProvider>));
+  expect(nodes().filter(node => node.data.liveCall).map(node => [node.id, node.data.liveCall?.started_ts])).toEqual([['q0', 195]]);
+  const before = nodes();
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} data={requests}
+    snapshot={{ ...next, work_status: { ...next.work_status!, activityAt: 200 } }} /></QueryClientProvider>));
+  expect(nodes()).toBe(before);
+});
+
+it('updates a request from stopped to interrupted while the server state stays paused', () => {
+  const requests: Dataset = { ...data, tasks: [{ id: 'q0', title: '帮我写一句问候语', status: 'in_progress', role: 'manager', turn_kind: 'qa' }] };
+  const status = { state: 'paused', reason: 'not_running', role: '', roles: [], taskId: '', title: '', activityAt: null, foreground: false,
+    label: { 'zh-CN': '已停止', en: 'Stopped' } } as NonNullable<typeof props.snapshot.work_status>;
+  const show = (work_status: typeof status) => <QueryClientProvider client={client}><MapCanvas {...props} data={requests} snapshot={{ ...props.snapshot, work_status }} /></QueryClientProvider>;
+  act(() => renderer.update(show(status)));
+  expect(nodes()[0].data.workStatus?.label).toEqual(status.label);
+  const interrupted = { ...status, label: { 'zh-CN': '执行中断', en: 'Interrupted' } };
+  act(() => renderer.update(show(interrupted)));
+  expect(nodes()[0].data.workStatus?.label).toEqual(interrupted.label);
+});
+
+it("keeps the task reader open when background focus changes and reads the real trajectory", () => {
+  client.setQueryData(['backlog-item', 'navigation', 'failed'], { ...data.tasks[1], objective: 'Check the failed route.' });
   act(() => nodes().find(node => node.id === 'failed')!.data.open('failed'));
   act(() => nodes().find(node => node.id === 'failed')!.data.readCopy!('failed', 'failed'));
   const reader = () => renderer.root.findByProps({ 'data-testid': 'map-task-reading' });
   expect(reader().props['data-task-id']).toBe('failed');
-  const positions = nodes().map(node => node.position);
-  const updated: MapCopy = { ...retained, cards: { failed: { ...retained.cards.failed, title: 'Updated task explanation', generated_at: 2 } },
-    relations: [{ source: 'parent', target: 'unrelated', kind: 'semantic', label: 'Explains' }] };
-  await act(async () => { client.setQueryData(key, updated); await new Promise(resolve => setTimeout(resolve, 0)); });
-  expect(nodes().map(node => node.position)).not.toEqual(positions);
-
-  // ReactFlow/camera animation is mocked here. Exercise its observable focus
-  // change and the owning node's detailed-mode cleanup explicitly.
   act(() => {
     nodes().find(node => node.id === 'failed')!.data.readCopy!('failed', null);
     button('Fit map').props.onClick();
   });
   expect(focused()).toBeUndefined();
-  expect(reader().props['data-task-id']).toBe('failed');
-  expect(reader().findByType(MapReaderContent).props.card.title).toBe('Updated task explanation');
-  expect(reader().findByType(MapReaderContent).props.selection.request.task_id).toBe('failed');
-  expect(generate).not.toHaveBeenCalled();
-
+  expect(reader().findByType(MapReaderContent).props.taskId).toBe('failed');
+  expect(reader().findByType(TaskTrace).props.taskId).toBe('failed');
   act(() => renderer.root.findAllByType(Modal).find(modal => modal.props.label === 'Task explanation')!.props.onClose());
   expect(renderer.root.findAllByProps({ 'data-testid': 'map-task-reading' })).toHaveLength(0);
 });
 
-it.each([false, true])('shares selected error status between task and step readers with readOnly=%s', readOnly => {
+it.each([
+  ["same desktop canvas", 1440, 960, true],
+  ["phone after desktop", 390, 716, false],
+  ["shorter desktop window", 1440, 700, false],
+] as const)("restores a saved view only on the %s", (_, width, height, restore) => {
   act(() => renderer.unmount());
-  const retry = vi.fn().mockResolvedValue(undefined);
-  const failure = new Error('Explanation did not finish');
-  const generation = {
-    copy: undefined, ready: true, generating: false, foundationRequired: false, readingGenerating: false, generationPhase: undefined, readingNeedsUpdate: true,
-    questionContext: { locale: 'en-US' as const, preview: null, foundationId: null },
-    readingRequest: { key: 'failed', task_id: 'failed', kind: 'task', event_ids: ['failure'] },
-    generationError: failure, generationUnavailable: false, retry,
+  memory.camera = {
+    canvasSize: { width: 1440, height: 960 },
+    viewport: { x: -3002.56, y: -806.481, zoom: 0.746998 },
+    overview: { x: 63, y: 280, zoom: 0.16 }, focusId: 'failed', detailed: true,
   };
-  const hook = vi.spyOn(mapCopyHook, 'useMapCopy').mockReturnValue(generation);
-  act(() => { renderer = create(<QueryClientProvider client={client}><MapCanvas {...props} readOnly={readOnly} /></QueryClientProvider>, {
-    createNodeMock: (element) => element.props.className?.split(' ').includes('map-canvas-wrap') ? { clientWidth: 1440 } : null,
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+  vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  initialization.ready = true;
+  act(() => { renderer = create(<QueryClientProvider client={client}><MapCanvas {...props} /></QueryClientProvider>, {
+    createNodeMock: (element) => element.props.className?.split(" ").includes("map-canvas-wrap")
+      ? { clientWidth: width, clientHeight: height } : null,
   }); });
-  act(() => nodes().find(node => node.id === 'failed')!.data.open('failed'));
-  act(() => nodes().find(node => node.id === 'failed')!.data.readCopy!('failed', 'failed'));
-  const reader = renderer.root.findByProps({ 'data-testid': 'map-task-reading' }).findByType(MapReaderContent);
-  const selected = reader.props.selection;
-  expect(selected.error).toBe(failure);
-  expect(selected.retry).toBe(readOnly ? undefined : retry);
-  expect(nodes().find(node => node.id === 'failed')!.data.readerCopy).toEqual(selected);
-  expect(nodes().filter(node => node.id !== 'failed').every(node => !node.data.readerCopy)).toBe(true);
-  expect(reader.findByProps({ role: 'status' }).children).toEqual(['The explanation could not be prepared. This request will not be repeated automatically.']);
-  const buttons = reader.findAll(node => node.type === 'button' && node.children.includes('Retry'));
-  expect(buttons).toHaveLength(readOnly ? 0 : 1);
-  if (!readOnly) {
-    act(() => buttons[0].props.onClick());
-    expect(retry).toHaveBeenCalledOnce();
+  act(() => { for (const callback of frames.splice(0)) callback(0); });
+  if (restore) {
+    expect(restoreCamera).toHaveBeenCalledWith(memory.camera);
+    expect(fitCamera).not.toHaveBeenCalled();
+  } else {
+    expect(restoreCamera).not.toHaveBeenCalled();
+    // A phone too opens on the whole map, not on one task's tall card.
+    expect(fitCamera).toHaveBeenCalledOnce();
+    expect(fitCamera.mock.lastCall?.[0]).toBeUndefined();
   }
-  hook.mockReturnValue({ ...generation, readingRequest: { ...generation.readingRequest, key: 'failure', kind: 'result' },
-    generationError: null, generationUnavailable: true });
-  act(() => nodes().find(node => node.id === 'failed')!.data.readCopy!('failed', 'failure'));
-  expect(renderer.root.findAllByProps({ 'data-testid': 'map-task-reading' })).toHaveLength(0);
-  const step = nodes().find(node => node.id === 'failed')!.data.readerCopy!;
-  expect(step.request.key).toBe('failure');
-  expect(step.error).toBeNull();
-  expect(step.unavailable).toBe(true);
-  expect(step.retry).toBe(readOnly ? undefined : retry);
-});
-
-it("does not count a partial research execution as a completed overall goal", () => {
-  const partial = { ...data, tasks: [data.tasks[0]], events: [{
-    id: "ended", item_id: "parent", type: "life.mission.completed", ts: 5, text: "",
-    success: true, overall_complete: false, campaign_continues: true,
-  }] };
-  act(() => renderer.update(
-    <QueryClientProvider client={client}><MapCanvas {...props} data={partial} /></QueryClientProvider>,
-  ));
-  const sentence = renderer.root.findByProps({ className: "map-status-text" }).children.join("");
-  expect(sentence).toContain("1 execution ended");
-  expect(sentence).toContain("execution completion is not overall completion");
-  expect(sentence).not.toContain("all completed");
-  // The header no longer carries a progress strip; the sentence is the only tally.
-  expect(renderer.root.findAllByProps({ className: "map-progress-strip" })).toHaveLength(0);
-  expect(nodes()[0].data.task.status).toBe("done");
-  expect(nodes()[0].data.completionScope).toContain("further work remained");
-});
-
-it("connects a historical review error to the project's final review and deliverables", () => {
-  const failed = { ...data.tasks[1], outcome: { review_status: "unavailable" }, finished_ts: 10 };
-  const final = { ...data.tasks[0], id: "final", started_ts: 11, finished_ts: 12,
-    outcome: { execution_status: "completed", review_status: "done", stage_certification: "certified" } };
-  const complete = { ...data, tasks: [failed, final], events: [
-    { id: "end", item_id: "final", type: "life.mission.completed", ts: 13, text: "", overall_complete: true },
-  ] };
-  const onOpenDelivery = vi.fn();
-  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} data={complete}
-    actions={{ ...props.actions, deliveryCount: 1, onOpenDelivery }} /></QueryClientProvider>));
-  act(() => nodes().find(node => node.id === failed.id)!.data.open(failed.id));
-  const banner = renderer.root.findByProps({ className: "map-final-review" });
-  expect(banner.findByType("strong").children).toEqual(["Final delivery passed review"]);
-  expect(banner.findAllByType("span").some(span => span.children.includes(
-    " · This project was delivered later; this card retains its earlier review error."))).toBe(true);
-  act(() => banner.findAllByType("button")[0].props.onClick());
-  expect(focused()).toBe("final");
-  act(() => banner.findAllByType("button")[1].props.onClick());
-  expect(onOpenDelivery).toHaveBeenCalledOnce();
-  expect(nodes().find(node => node.id === failed.id)!.data.task.status).toBe("failed");
-  act(() => nodes().find(node => node.id === failed.id)!.data.readCopy!(failed.id, failed.id));
-  const reader = renderer.root.findByProps({ "data-testid": "map-task-reading" });
-  const laterReview = reader.findAllByType("button").find(item =>
-    item.children.includes("View this project's later accepted final review"))!;
-  act(() => laterReview.props.onClick());
-  expect(renderer.root.findAllByProps({ "data-testid": "map-task-reading" })).toHaveLength(0);
-  expect(focused()).toBe("final");
 });
 
 it("measures offscreen cards before fitting and after graph growth", () => {
@@ -257,31 +233,10 @@ it("measures offscreen cards before fitting and after graph growth", () => {
   expect(renderer.root.findByProps({ "data-testid": "flow" }).props["data-culling"]).toBe(true);
 });
 
-it.each(["paused_provider_fence", "paused_external_work", "blocked"])(
-  "does not call unfinished %s work ready",
-  (status) => {
-    act(() => renderer.update(
-      <QueryClientProvider client={client}>
-        <MapCanvas {...props} data={{ ...data, tasks: [
-          data.tasks[0], { ...data.tasks[1], status },
-        ] }} />
-      </QueryClientProvider>,
-    ));
-    expect(renderer.root.findByProps({ className: "map-status-text" }).children.join(""))
-      .toBe("2 tasks · 1 done · paused");
-  },
-);
-
-it("cycles all attention tasks and displays their actual question or failure reason", () => {
-  const jump = () => act(() => button("Cycle through 2 tasks needing attention").props.onClick());
-  jump();
-  expect(focused()).toBe("question");
-  expect(renderer.root.findByProps({ className: "map-attention-detail" }).findByType("p").children).toEqual(["Which bridge?"]);
-  jump();
-  expect(focused()).toBe("failed");
-  expect(renderer.root.findByProps({ className: "map-attention-detail" }).findByType("p").children).toEqual(["The path is disconnected."]);
-  jump();
-  expect(focused()).toBe("question");
+it("keeps attention counts and question details out of the map", () => {
+  expect(renderer.root.findAll(node => typeof node.type === 'string').flatMap(node => node.children.filter(child => typeof child === 'string')).join('')).not.toContain('Which bridge?');
+  expect(renderer.root.findAllByProps({ className: 'map-attention-detail' })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ className: 'map-attention-link' })).toHaveLength(0);
 });
 
 it("shows the result that Enter actually selected, including wraparound and changed searches", () => {
@@ -338,4 +293,46 @@ it("keeps normal card navigation when the traced task disappears from the live m
   expect(button("Trace dependencies").props["aria-pressed"]).toBe(false);
   act(() => nodes()[0].data.open(nodes()[0].id));
   expect(focused()).toBe("parent");
+});
+
+it('waits for the initial fit before locating the task of a team-letter search result', () => {
+  const frames: FrameRequestCallback[] = [];
+  const located = vi.fn();
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} requestedTaskId="question" onTaskLocated={located} /></QueryClientProvider>));
+  expect(focused()).toBeUndefined();
+  initialization.ready = true;
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} requestedTaskId="question" onTaskLocated={located} /></QueryClientProvider>));
+  act(() => { for (const callback of frames.splice(0)) callback(0); });
+  expect(focused()).toBe('question');
+  expect(located).toHaveBeenCalledOnce();
+  // Ordinary map updates keep the user's subsequent navigation.
+  act(() => button('Fit map').props.onClick());
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} data={{ ...data }} requestedTaskId="question" onTaskLocated={located} /></QueryClientProvider>));
+  expect(focused()).toBeUndefined();
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} /></QueryClientProvider>));
+  act(() => renderer.update(<QueryClientProvider client={client}><MapCanvas {...props} requestedTaskId="question" onTaskLocated={located} /></QueryClientProvider>));
+  expect(focused()).toBe('question');
+  expect(located).toHaveBeenCalledTimes(2);
+});
+
+it("opens the minimap only on request and offers no map input path", () => {
+  expect(renderer.root.findAllByProps({ "data-testid": "minimap" })).toHaveLength(0);
+  expect(button("Minimap").props["aria-expanded"]).toBe(false);
+  act(() => button("Minimap").props.onClick());
+  expect(renderer.root.findAllByProps({ "data-testid": "minimap" })).toHaveLength(1);
+  act(() => button("Minimap").props.onClick());
+  expect(renderer.root.findAllByProps({ "data-testid": "minimap" })).toHaveLength(0);
+  expect(renderer.root.findAllByType("textarea")).toHaveLength(0);
+  expect(nodes().every(node => !('quote' in node.data) && !('menu' in node.data))).toBe(true);
+});
+
+it('hands keyboard zoom to map search while pointer zoom keeps map navigation', () => {
+  act(() => nodes().find(node => node.id === 'failed')!.data.open('failed', true));
+  expect(focused()).toBe('failed');
+  expect(focusSearch).toHaveBeenCalledOnce();
+  act(() => nodes().find(node => node.id === 'parent')!.data.open('parent', false));
+  expect(focused()).toBe('parent');
+  expect(focusSearch).toHaveBeenCalledOnce();
 });

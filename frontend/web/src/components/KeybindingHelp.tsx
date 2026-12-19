@@ -1,26 +1,22 @@
 import { Modal, ModalHeader } from './Modal';
-import { COMMANDS } from '../../../core/src/commands';
 import { useI18n } from '../i18n';
-import { localizedHelpGroups } from '../lib/commandI18n';
+import { shortcut } from '../lib/format';
 
 const BINDINGS: { keys: string; desc: string }[] = [
-  { keys: '⌘K / Ctrl+K', desc: 'help.palette' },
-  { keys: '⌘B / Ctrl+B', desc: 'help.sessions' },
-  { keys: '⌘J / Ctrl+J', desc: 'help.managerChat' },
-  { keys: '⌘R / Ctrl+R', desc: 'help.rewrite' },
-  { keys: '⌘T / Ctrl+T', desc: 'help.reasoning' },
-  { keys: '⌘. / Ctrl+.', desc: 'help.kiosk' },
-  { keys: '/', desc: 'help.composer' },
+  { keys: shortcut('K'), desc: 'help.palette' },
+  { keys: shortcut('B'), desc: 'help.sessions' },
+  { keys: `/ · ${shortcut('J')}`, desc: 'help.composer' },
+  { keys: '@ / #', desc: 'help.mention' },
+  { keys: 'Tab', desc: 'help.acceptSuggestion' },
   { keys: '↵ Enter', desc: 'help.send' },
   { keys: 'Shift+Enter', desc: 'help.newline' },
   { keys: '?', desc: 'help.thisHelp' },
   { keys: 'Esc', desc: 'help.escape' },
 ];
 
-/** ? keybinding help overlay — keyboard shortcuts at top, full command reference below. */
+/** ? keybinding help overlay — keyboard shortcuts. */
 export function KeybindingHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { locale, t } = useI18n();
-  const groups = localizedHelpGroups(COMMANDS, locale);
+  const { t } = useI18n();
   return (
     <Modal open={open} onClose={onClose} label={t('help.title')} width="max-w-2xl">
       <ModalHeader title={t('help.title')} />
@@ -35,20 +31,7 @@ export function KeybindingHelp({ open, onClose }: { open: boolean; onClose: () =
             </div>
           ))}
         </div>
-        <div className="border-t border-line px-4 pb-4 pt-3">
-          <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-ink-faint">{t('help.commands')}</p>
-          {groups.map((group) => (
-            <div key={group.group} className="mb-4">
-              <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{group.group}</p>
-              {group.rows.map((row) => (
-                <div key={row.label} className="flex items-start justify-between gap-4 py-1">
-                  <code className="shrink-0 font-mono text-xs text-ink">{row.label}</code>
-                  <span className="text-right text-xs text-ink-dim">{row.desc}</span>
-                </div>
-              ))}
-            </div>
-          ))}
-        </div>
+
       </div>
     </Modal>
   );
