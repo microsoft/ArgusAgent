@@ -422,10 +422,21 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let settings = DesktopSettings { port: 0, token: "desktop-test-token".into(), ..Default::default() };
         let mut child = argus_command(&node, &shipped_argus(), None, &settings, home.path()).unwrap().spawn().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let diagnostics = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                eprintln!("Argus stderr: {}", redact_sensitive_text(&line));
+            }
+        });
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let origin = timeout(Duration::from_secs(30), async {
             loop {
-                let line = lines.next_line().await.unwrap().expect("Argus exited before it listened");
+                let Some(line) = lines.next_line().await.unwrap() else {
+                    let status = child.wait().await.unwrap();
+                    diagnostics.await.unwrap();
+                    panic!("Argus exited before it listened: {status}");
+                };
                 if let Some(origin) = ready_origin(&line) {
                     break origin;
                 }
