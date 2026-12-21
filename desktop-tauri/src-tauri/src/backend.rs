@@ -409,10 +409,10 @@ mod tests {
         }
     }
 
-    /// The Argus the build copied beside the test binary, as Tauri places
-    /// resources beside a development executable: the package's layout.
+    /// Match tauri-build's resource staging directory. Cargo may put test
+    /// executables outside deps/, so their location is not a reliable base.
     fn shipped_argus() -> PathBuf {
-        let target = env::current_exe().unwrap().parent().and_then(Path::parent).unwrap().to_path_buf();
+        let target = Path::new(env!("OUT_DIR")).ancestors().nth(3).expect("Tauri resource directory");
         target.join("argus-core").join("dist").join("argus.mjs")
     }
 
