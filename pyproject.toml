@@ -32,7 +32,7 @@ dependencies = [
   "PyYAML>=6",
   "portalocker>=3",
   "jsonschema>=4",
-  "pypdf>=5,<7",
+  "pypdf>=5,<8",
   "fastapi>=0.110",
   "python-multipart>=0.0.9",
   "uvicorn[standard]>=0.29",
@@ -67,7 +67,7 @@ visual-web = [
 # Layout-aware PDF inspection.
 paper = [
   "pymupdf>=1.26,<2",
-  "pypdf>=5,<7",
+  "pypdf>=5,<8",
 ]
 # Optional Ed25519 provenance signing.
 signing = [
