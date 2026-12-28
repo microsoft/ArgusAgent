@@ -21,7 +21,7 @@
     "dist:dir": "npm run build:web && npm run build:backend && npm run build && electron-builder --win --dir"
   },
   "dependencies": {
-    "adm-zip": "^0.6.0",
+    "adm-zip": "^0.6.1",
     "electron-log": "^5.2.4"
   },
   "devDependencies": {
